@@ -1,0 +1,6 @@
+{
+  "name": "Catch the Kaki Lah",
+  "description": "A Singapore English social-deduction kopitiam party game adapted from Raja-Rani-Manthri-Kallan-Police for 5 players across Solo vs Bots, Pass-and-Play, and Online Rooms.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

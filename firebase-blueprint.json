@@ -1,0 +1,281 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "An active 5-player Catch the Kaki Lah game room stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "5-character room code excluding 0, O, 1, I.",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the room host.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hostName": {
+          "type": "string",
+          "description": "Display name of the room host.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "rolePack": {
+          "type": "string",
+          "description": "Selected role pack identifier.",
+          "enum": ["singapore_heist", "classic_heritage"]
+        },
+        "singlishEnabled": {
+          "type": "boolean",
+          "description": "Whether Singlish banter is enabled by default for the room."
+        },
+        "targetRounds": {
+          "type": "integer",
+          "description": "Total rounds in the match (5 or 10).",
+          "enum": [5, 10]
+        },
+        "currentRoundNumber": {
+          "type": "integer",
+          "description": "Current round number (0 in lobby, 1..10 in match)."
+        },
+        "phase": {
+          "type": "string",
+          "description": "Current phase of the state machine.",
+          "enum": ["LOBBY", "DRAW", "INSPECTOR_REVEAL", "ACCUSATION", "RESOLUTION", "ROUND_SUMMARY", "MATCH_END"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Overall room lifecycle status.",
+          "enum": ["LOBBY", "IN_PROGRESS", "COMPLETED"]
+        },
+        "seed": {
+          "type": "integer",
+          "description": "Deterministic PRNG seed for balanced 5-round block rotation."
+        },
+        "version": {
+          "type": "integer",
+          "description": "Optimistic concurrency version counter."
+        },
+        "inspectorSeat": {
+          "type": "integer",
+          "description": "Seat index (0..4) of the public Inspector in the current round."
+        },
+        "selectedSuspectSeat": {
+          "type": "integer",
+          "description": "Seat index (-1 or 0..4) currently targeted by the Inspector."
+        },
+        "accusedSeat": {
+          "type": "integer",
+          "description": "Seat index (-1 or 0..4) locked in by the Inspector."
+        },
+        "outcome": {
+          "type": "string",
+          "description": "Outcome of the current round once resolved.",
+          "enum": ["PENDING", "CAUGHT", "ESCAPED_WRONG", "ESCAPED_TIMEOUT"]
+        },
+        "pointsStolen": {
+          "type": "integer",
+          "description": "Points stolen by the Kaki (0 or 500)."
+        },
+        "accusationDeadlineMs": {
+          "type": "integer",
+          "description": "Epoch timestamp in milliseconds for the 45-second accusation deadline."
+        },
+        "resolutionHeadline": {
+          "type": "string",
+          "description": "Banter headline displayed at round resolution.",
+          "maxLength": 160
+        },
+        "revealedRolesSummary": {
+          "type": "string",
+          "description": "Public role summary populated only during RESOLUTION, ROUND_SUMMARY, or MATCH_END (empty string prior to resolution).",
+          "maxLength": 300
+        },
+        "seat0Name": {
+          "type": "string",
+          "description": "Seat 1 player name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "seat1Name": {
+          "type": "string",
+          "description": "Seat 2 player name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "seat2Name": {
+          "type": "string",
+          "description": "Seat 3 player name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "seat3Name": {
+          "type": "string",
+          "description": "Seat 4 player name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "seat4Name": {
+          "type": "string",
+          "description": "Seat 5 player name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "seat0Score": {
+          "type": "integer",
+          "description": "Seat 1 cumulative match score."
+        },
+        "seat1Score": {
+          "type": "integer",
+          "description": "Seat 2 cumulative match score."
+        },
+        "seat2Score": {
+          "type": "integer",
+          "description": "Seat 3 cumulative match score."
+        },
+        "seat3Score": {
+          "type": "integer",
+          "description": "Seat 4 cumulative match score."
+        },
+        "seat4Score": {
+          "type": "integer",
+          "description": "Seat 5 cumulative match score."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "code",
+        "hostUid",
+        "hostName",
+        "rolePack",
+        "singlishEnabled",
+        "targetRounds",
+        "currentRoundNumber",
+        "phase",
+        "status",
+        "seed",
+        "version",
+        "inspectorSeat",
+        "selectedSuspectSeat",
+        "accusedSeat",
+        "outcome",
+        "pointsStolen",
+        "accusationDeadlineMs",
+        "resolutionHeadline",
+        "revealedRolesSummary",
+        "seat0Name",
+        "seat1Name",
+        "seat2Name",
+        "seat3Name",
+        "seat4Name",
+        "seat0Score",
+        "seat1Score",
+        "seat2Score",
+        "seat3Score",
+        "seat4Score",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchHistory": {
+      "title": "MatchHistory",
+      "description": "Completed match record persisted in Firestore for signed-in players.",
+      "type": "object",
+      "properties": {
+        "matchId": {
+          "type": "string",
+          "description": "Unique match record identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the player who recorded the match.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "playerName": {
+          "type": "string",
+          "description": "Sanitized player display name.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "mode": {
+          "type": "string",
+          "description": "Game mode played.",
+          "enum": ["solo_bots", "pass_and_play", "online_room"]
+        },
+        "rolePack": {
+          "type": "string",
+          "description": "Role pack used in the match.",
+          "enum": ["singapore_heist", "classic_heritage"]
+        },
+        "targetRounds": {
+          "type": "integer",
+          "description": "Number of rounds played (5 or 10).",
+          "enum": [5, 10]
+        },
+        "finalScore": {
+          "type": "integer",
+          "description": "Player's final total score."
+        },
+        "rank": {
+          "type": "integer",
+          "description": "Player's final rank (1..5)."
+        },
+        "correctAccusations": {
+          "type": "integer",
+          "description": "Number of correct accusations as Inspector."
+        },
+        "heistsPulledOff": {
+          "type": "integer",
+          "description": "Number of 500-point steals and timeout escapes as Kaki."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "matchId",
+        "ownerUid",
+        "playerName",
+        "mode",
+        "rolePack",
+        "targetRounds",
+        "finalScore",
+        "rank",
+        "correctAccusations",
+        "heistsPulledOff",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Active 5-player Catch the Kaki Lah rooms keyed by 5-character room code."
+    },
+    "/match_history/{matchId}": {
+      "schema": { "$ref": "#/entities/MatchHistory" },
+      "description": "Completed match records owned by individual authenticated players."
+    }
+  }
+}

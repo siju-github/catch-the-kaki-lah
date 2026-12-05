@@ -1,0 +1,189 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened Global Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 5 && code.matches('^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'sijumonabraham@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // Validation Blueprint: Room
+    function isValidRoom(data) {
+      return data.keys().hasAll([
+        'code', 'hostUid', 'hostName', 'rolePack', 'singlishEnabled',
+        'targetRounds', 'currentRoundNumber', 'phase', 'status', 'seed',
+        'version', 'inspectorSeat', 'selectedSuspectSeat', 'accusedSeat',
+        'outcome', 'pointsStolen', 'accusationDeadlineMs', 'resolutionHeadline',
+        'revealedRolesSummary', 'seat0Name', 'seat1Name', 'seat2Name',
+        'seat3Name', 'seat4Name', 'seat0Score', 'seat1Score', 'seat2Score',
+        'seat3Score', 'seat4Score', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'code', 'hostUid', 'hostName', 'rolePack', 'singlishEnabled',
+        'targetRounds', 'currentRoundNumber', 'phase', 'status', 'seed',
+        'version', 'inspectorSeat', 'selectedSuspectSeat', 'accusedSeat',
+        'outcome', 'pointsStolen', 'accusationDeadlineMs', 'resolutionHeadline',
+        'revealedRolesSummary', 'seat0Name', 'seat1Name', 'seat2Name',
+        'seat3Name', 'seat4Name', 'seat0Score', 'seat1Score', 'seat2Score',
+        'seat3Score', 'seat4Score', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidRoomCode(data.code) &&
+      isValidId(data.hostUid) &&
+      data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 32 &&
+      data.rolePack is string && data.rolePack.size() <= 32 &&
+      (data.rolePack == 'singapore_heist' || data.rolePack == 'classic_heritage') &&
+      data.singlishEnabled is bool &&
+      data.targetRounds is int && (data.targetRounds == 5 || data.targetRounds == 10) &&
+      data.currentRoundNumber is int && data.currentRoundNumber >= 0 && data.currentRoundNumber <= 10 &&
+      data.phase is string && data.phase.size() <= 24 &&
+      (data.phase == 'LOBBY' || data.phase == 'DRAW' || data.phase == 'INSPECTOR_REVEAL' ||
+       data.phase == 'ACCUSATION' || data.phase == 'RESOLUTION' || data.phase == 'ROUND_SUMMARY' ||
+       data.phase == 'MATCH_END') &&
+      data.status is string && data.status.size() <= 20 &&
+      (data.status == 'LOBBY' || data.status == 'IN_PROGRESS' || data.status == 'COMPLETED') &&
+      data.seed is int && data.seed >= 0 &&
+      data.version is int && data.version >= 1 &&
+      data.inspectorSeat is int && data.inspectorSeat >= 0 && data.inspectorSeat <= 4 &&
+      data.selectedSuspectSeat is int && data.selectedSuspectSeat >= -1 && data.selectedSuspectSeat <= 4 &&
+      data.accusedSeat is int && data.accusedSeat >= -1 && data.accusedSeat <= 4 &&
+      data.outcome is string && data.outcome.size() <= 24 &&
+      (data.outcome == 'PENDING' || data.outcome == 'CAUGHT' ||
+       data.outcome == 'ESCAPED_WRONG' || data.outcome == 'ESCAPED_TIMEOUT') &&
+      data.pointsStolen is int && (data.pointsStolen == 0 || data.pointsStolen == 500) &&
+      data.accusationDeadlineMs is int && data.accusationDeadlineMs >= 0 &&
+      data.resolutionHeadline is string && data.resolutionHeadline.size() <= 160 &&
+      data.revealedRolesSummary is string && data.revealedRolesSummary.size() <= 300 &&
+      data.seat0Name is string && data.seat0Name.size() >= 1 && data.seat0Name.size() <= 32 &&
+      data.seat1Name is string && data.seat1Name.size() >= 1 && data.seat1Name.size() <= 32 &&
+      data.seat2Name is string && data.seat2Name.size() >= 1 && data.seat2Name.size() <= 32 &&
+      data.seat3Name is string && data.seat3Name.size() >= 1 && data.seat3Name.size() <= 32 &&
+      data.seat4Name is string && data.seat4Name.size() >= 1 && data.seat4Name.size() <= 32 &&
+      data.seat0Score is int && data.seat0Score >= 0 && data.seat0Score <= 50000 &&
+      data.seat1Score is int && data.seat1Score >= 0 && data.seat1Score <= 50000 &&
+      data.seat2Score is int && data.seat2Score >= 0 && data.seat2Score <= 50000 &&
+      data.seat3Score is int && data.seat3Score >= 0 && data.seat3Score <= 50000 &&
+      data.seat4Score is int && data.seat4Score >= 0 && data.seat4Score <= 50000 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: MatchHistory
+    function isValidMatchHistory(data) {
+      return data.keys().hasAll([
+        'matchId', 'ownerUid', 'playerName', 'mode', 'rolePack',
+        'targetRounds', 'finalScore', 'rank', 'correctAccusations',
+        'heistsPulledOff', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'matchId', 'ownerUid', 'playerName', 'mode', 'rolePack',
+        'targetRounds', 'finalScore', 'rank', 'correctAccusations',
+        'heistsPulledOff', 'createdAt'
+      ]) &&
+      isValidId(data.matchId) &&
+      isValidId(data.ownerUid) &&
+      data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 32 &&
+      data.mode is string && data.mode.size() <= 20 &&
+      (data.mode == 'solo_bots' || data.mode == 'pass_and_play' || data.mode == 'online_room') &&
+      data.rolePack is string && data.rolePack.size() <= 32 &&
+      (data.rolePack == 'singapore_heist' || data.rolePack == 'classic_heritage') &&
+      data.targetRounds is int && (data.targetRounds == 5 || data.targetRounds == 10) &&
+      data.finalScore is int && data.finalScore >= 0 && data.finalScore <= 50000 &&
+      data.rank is int && data.rank >= 1 && data.rank <= 5 &&
+      data.correctAccusations is int && data.correctAccusations >= 0 && data.correctAccusations <= 10 &&
+      data.heistsPulledOff is int && data.heistsPulledOff >= 0 && data.heistsPulledOff <= 10 &&
+      data.createdAt is timestamp;
+    }
+
+    // Collection: /rooms/{roomCode}
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if isSignedIn() && resource.data.hostUid == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming()) &&
+        incoming().code == roomCode &&
+        incoming().hostUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidRoomCode(roomCode) &&
+        isValidRoom(incoming()) &&
+        incoming().code == existing().code &&
+        incoming().hostUid == existing().hostUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            existing().status != 'COMPLETED' &&
+            existing().hostUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'rolePack', 'singlishEnabled', 'targetRounds', 'currentRoundNumber',
+              'phase', 'status', 'seed', 'version', 'inspectorSeat',
+              'selectedSuspectSeat', 'accusedSeat', 'outcome', 'pointsStolen',
+              'accusationDeadlineMs', 'resolutionHeadline', 'revealedRolesSummary',
+              'seat0Name', 'seat1Name', 'seat2Name', 'seat3Name', 'seat4Name',
+              'seat0Score', 'seat1Score', 'seat2Score', 'seat3Score', 'seat4Score',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() &&
+        isValidRoomCode(roomCode) &&
+        (existing().hostUid == request.auth.uid || isAdmin());
+    }
+
+    // Collection: /match_history/{matchId}
+    match /match_history/{matchId} {
+      allow get: if isSignedIn() && isValidId(matchId) && (existing().ownerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(matchId) &&
+        isValidMatchHistory(incoming()) &&
+        incoming().matchId == matchId &&
+        incoming().ownerUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(matchId) &&
+        (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+  }
+}
