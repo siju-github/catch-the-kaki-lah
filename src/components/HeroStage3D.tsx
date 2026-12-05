@@ -180,14 +180,14 @@ export default function HeroStage3D({
       metalness: 0.85,
     });
     const sealMat = new THREE.MeshStandardMaterial({
-      color: 0xdc2626,
-      roughness: 0.35,
-      metalness: 0.2,
+      color: 0xf43f5e,
+      roughness: 0.3,
+      metalness: 0.25,
     });
     const saucerMat = new THREE.MeshStandardMaterial({
-      color: 0x291d15,
-      roughness: 0.4,
-      metalness: 0.3,
+      color: 0x3b1d7a,
+      roughness: 0.35,
+      metalness: 0.35,
     });
 
     // Part 1: Kopitiam wooden tray pedestal
@@ -233,7 +233,7 @@ export default function HeroStage3D({
     // Composite 8-part Resolution Heist / Case Cracked Trophy Group (for RESOLUTION_HEIST)
     const heistGroup = new THREE.Group();
     const isStolen = outcomeRef.current !== 'CAUGHT';
-    const badgeColor = isStolen ? 0xef4444 : 0x10b981;
+    const badgeColor = isStolen ? 0xf43f5e : 0x10b981;
     const badgeMat = new THREE.MeshStandardMaterial({
       color: badgeColor,
       roughness: 0.25,
@@ -273,7 +273,8 @@ export default function HeroStage3D({
 
     let frameId = 0;
     let disposed = false;
-    const clock = new THREE.Clock();
+    const startTimeMs = performance.now();
+    let lastFrameMs = startTimeMs;
     let currentFlapAngle = 0;
 
     function afterDraw(cb: () => void) {
@@ -299,8 +300,10 @@ export default function HeroStage3D({
 
     function tick() {
       if (disposed) return;
-      const dt = Math.min(clock.getDelta(), 0.05);
-      const elapsed = clock.getElapsedTime();
+      const nowMs = performance.now();
+      const dt = Math.min((nowMs - lastFrameMs) / 1000, 0.05);
+      lastFrameMs = nowMs;
+      const elapsed = (nowMs - startTimeMs) / 1000;
 
       const activeMode = modeRef.current;
       chitGroup.visible = activeMode === 'CHIT_UNFOLD';
@@ -362,23 +365,23 @@ export default function HeroStage3D({
       <div
         data-testid="hero-stage-2d-fallback"
         onClick={onInteract}
-        className="relative w-full h-48 sm:h-56 rounded-2xl border border-amber-500/40 bg-gradient-to-br from-[#2B1D14] via-[#1C130E] to-[#120D0A] flex flex-col items-center justify-center p-5 text-center select-none cursor-pointer overflow-hidden"
+        className="relative w-full h-48 sm:h-56 rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-br from-[#371A75] via-[#212468] to-[#113158] flex flex-col items-center justify-center p-5 text-center select-none cursor-pointer overflow-hidden shadow-lg"
       >
         {mode === 'CHIT_UNFOLD' ? (
           <>
-            <div className="w-16 h-16 rounded-2xl bg-amber-500/20 border-2 border-amber-400 flex items-center justify-center mb-3 text-amber-300 shadow-inner">
+            <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-amber-400/30 to-pink-500/30 border-2 border-amber-300 flex items-center justify-center mb-3 text-amber-200 shadow-inner">
               {isUnfolded && role ? (
                 <RoleSymbolIcon symbolName={role.symbolName} className="w-9 h-9" />
               ) : (
                 <span className="font-mono font-bold text-2xl">?</span>
               )}
             </div>
-            <div className="font-display font-bold text-lg text-amber-100">
+            <div className="font-display font-bold text-lg text-white">
               {isUnfolded && role
                 ? `Secret Chit: ${role.displayName} (${role.basePoints} PTS)`
-                : 'Folded Kopitiam Paper Chit (2D Classic View)'}
+                : 'Folded Kopitiam Paper Chit (2D Pop View)'}
             </div>
-            <p className="text-xs text-amber-300/80 mt-1">
+            <p className="text-xs text-cyan-200 mt-1">
               {isUnfolded
                 ? 'Memorize your secret chit before the Inspector steps forward!'
                 : 'Tap or swipe to unfold your secret role chit'}
@@ -387,15 +390,15 @@ export default function HeroStage3D({
         ) : (
           <>
             <div
-              className={`px-4 py-1.5 rounded-xl font-display font-extrabold text-xl tracking-wide mb-2 border ${
+              className={`px-4 py-1.5 rounded-xl font-display font-extrabold text-xl tracking-wide mb-2 border-2 ${
                 outcome === 'CAUGHT'
-                  ? 'bg-emerald-950/90 border-emerald-400 text-emerald-300'
-                  : 'bg-red-950/90 border-red-400 text-red-300'
+                  ? 'bg-emerald-950/90 border-emerald-400 text-emerald-200'
+                  : 'bg-rose-950/90 border-rose-400 text-rose-200'
               }`}
             >
               {outcome === 'CAUGHT' ? 'CASE CRACKED! +100 VIP BONUS' : '500 PTS STOLEN BY KAKI!'}
             </div>
-            <p className="text-xs text-amber-200/90 max-w-md">
+            <p className="text-xs text-cyan-100 max-w-md">
               {outcome === 'CAUGHT'
                 ? 'The Inspector caught the Kaki red-handed and kept all 500 points!'
                 : 'The Kaki slipped away into the night market with the Inspector’s 500 points!'}
@@ -410,30 +413,30 @@ export default function HeroStage3D({
     <div
       data-testid="hero-stage-3d-canvas"
       onClick={onInteract}
-      className="relative w-full h-48 sm:h-56 rounded-2xl border border-amber-500/40 bg-gradient-to-b from-[#231811] to-[#130D0A] overflow-hidden cursor-pointer select-none"
+      className="relative w-full h-48 sm:h-56 rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#331A70] via-[#212363] to-[#132C54] overflow-hidden cursor-pointer select-none shadow-lg"
     >
       {/* Dedicated isolated WebGL canvas mount container (zero backdrop-filter over canvas) */}
       <div ref={mountRef} className="w-full h-full" />
 
       {/* Solid / RGBA HUD Caption Bar pinned at bottom of hero stage */}
-      <div className="pointer-events-none absolute bottom-2.5 left-3 right-3 flex items-center justify-between px-3 py-1.5 rounded-xl bg-[#120D0A]/90 border border-amber-500/30 text-xs">
+      <div className="pointer-events-none absolute bottom-2.5 left-3 right-3 flex items-center justify-between px-3 py-1.5 rounded-xl bg-[#160F38]/95 border border-cyan-400/40 text-xs">
         {mode === 'CHIT_UNFOLD' ? (
           <>
-            <span className="font-semibold text-amber-200">
+            <span className="font-semibold text-cyan-100">
               {isUnfolded && role
                 ? `Unfolded: ${role.displayName}`
                 : 'Sealed Kopitiam Paper Chit'}
             </span>
-            <span className="font-mono tabular-nums text-amber-400">
+            <span className="font-mono tabular-nums font-bold text-amber-300">
               {isUnfolded && role ? `${role.basePoints} BASE PTS` : 'Tap / Swipe to Peek'}
             </span>
           </>
         ) : (
           <>
-            <span className="font-display font-bold text-amber-200">
+            <span className="font-display font-bold text-cyan-100">
               {outcome === 'CAUGHT' ? 'CASE CRACKED! 500 PTS PROTECTED' : '500 PTS STOLEN!'}
             </span>
-            <span className="font-mono tabular-nums text-amber-400">
+            <span className="font-mono tabular-nums font-bold text-amber-300">
               {outcome === 'CAUGHT' ? '+100 VIP BONUS' : 'KAKI HEIST'}
             </span>
           </>

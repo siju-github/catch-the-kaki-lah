@@ -71,3 +71,12 @@ test('Phase 0 Dirty Dozen Security Invariants in firestore.rules', () => {
     'Must enforce resource.data ownership on allow list rules'
   );
 });
+
+test('Client room codes strictly satisfy isValidRoomCode regex (no 0, O, 1, I)', () => {
+  const appText = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.ok(!appText.includes("'SOLO5'"), 'App.tsx must not use invalid room code SOLO5 (contains O)');
+  assert.ok(!appText.includes("'KOPI5'"), 'App.tsx must not use invalid room code KOPI5 (contains O and I)');
+  assert.ok(!appText.includes("'LOCAL'"), 'App.tsx must not use invalid room code LOCAL (contains O)');
+  assert.ok(appText.includes('generateValidRoomCode()'), 'App.tsx must generate collision-safe valid room codes');
+});
+

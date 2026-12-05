@@ -9,7 +9,7 @@
  * - Online Room (5-char collision-safe room codes, server-authoritative timers & zero hidden-role leaks)
  */
 
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import confetti from 'canvas-confetti';
 import {
   Volume2,
@@ -31,6 +31,10 @@ import {
   LogOut,
   Cloud,
   Trash2,
+  Camera,
+  RefreshCw,
+  Search,
+  Send,
 } from 'lucide-react';
 import {
   AUTHORITY_CASE_CRACKED_BONUS,
@@ -61,15 +65,20 @@ import { KopitiamTitleEmblem, RoleSymbolIcon } from './components/RoleSymbolIcon
 import { RoleCard3D } from './components/RoleCard3D';
 import { HowToPlayDrawer } from './components/HowToPlayDrawer';
 import { InviteRoomModal } from './components/InviteRoomModal';
+import { AvatarPhotoModal } from './components/AvatarPhotoModal';
 import { DevPanel } from './components/DevPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { soundFX } from './utils/audio';
+import {
+  getRotatedRolePortraitUrl,
+  getSeatPortraitUrl,
+} from './utils/avatars';
 import {
   auth,
   onAuthStateChanged,
   signInWithGooglePopup,
   signOutUser,
-  createFirestoreRoom,
+  generateValidRoomCode,
   syncFirestoreRoomState,
   saveMatchHistoryToFirestore,
   loadMyMatchHistory,
@@ -78,8 +87,16 @@ import {
   type User,
 } from './firebase';
 
-// Single shared lazy-loaded 3D Hero Stage (never 5 canvases at once)
-const LazyHeroStage3D = lazy(() => import('./components/HeroStage3D'));
+import HeroStage3D from './components/HeroStage3D';
+
+interface KeyedInKakiClue {
+  id: string;
+  authorName: string;
+  authorAvatarUrl: string;
+  text: string;
+  targetSuspectId: string; // 'auto' or specific player id
+  roundNumber: number;
+}
 
 const PHASE_BANNERS: Record<
   GamePhase,
@@ -139,8 +156,19 @@ export default function App() {
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [cloudHistory, setCloudHistory] = useState<FirestoreMatchHistoryDoc[]>([]);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<string>('Firebase Connected');
-  const [liveVoiceLine, setLiveVoiceLine] = useState<string>('');
   const savedMatchIdRef = useRef<string | null>(null);
+
+  // Per-game portrait rotation counter (increments every time a new game starts so person images change!)
+  const [gameGeneration, setGameGeneration] = useState<number>(0);
+
+  // User custom uploaded photo or selected Kopitiam avatar (can be changed anytime while playing)
+  const [userCustomAvatar, setUserCustomAvatar] = useState<string | null>(null);
+  const [avatarModalOpen, setAvatarModalOpen] = useState<boolean>(false);
+
+  // Interactive "Key In Clue to Find the Kaki" state
+  const [clueInputText, setClueInputText] = useState<string>('');
+  const [clueTargetSuspectId, setClueTargetSuspectId] = useState<string>('auto');
+  const [keyedClues, setKeyedClues] = useState<KeyedInKakiClue[]>([]);
 
   // Local player Singlish override (null = follow room default)
   const [localSinglishOverride, setLocalSinglishOverride] = useState<boolean | null>(null);
@@ -172,7 +200,7 @@ export default function App() {
   const [localMatch, setLocalMatch] = useState<MatchState>(() =>
     createMatch({
       id: 'local_match_init',
-      code: 'LOCAL',
+      code: generateValidRoomCode(),
       mode: 'solo_bots',
       rolePack: 'singapore_heist',
       singlishEnabled: true,
@@ -228,13 +256,6 @@ export default function App() {
     document.body.dataset.phase = activePhase;
   }, [activePhase]);
 
-  // Subscribe to live spoken voice lines from soundFX
-  useEffect(() => {
-    return soundFX.subscribeVoiceLine((line) => {
-      setLiveVoiceLine(line);
-    });
-  }, []);
-
   // Listen to Firebase Auth state & load user's cloud match history when authenticated
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -278,7 +299,7 @@ export default function App() {
         // Immediately launch practice round vs bots
         const match = createMatch({
           id: `solo_${Date.now()}`,
-          code: 'KOPI5',
+          code: generateValidRoomCode(),
           mode: 'solo_bots',
           rolePack: 'singapore_heist',
           singlishEnabled: true,
@@ -288,6 +309,8 @@ export default function App() {
           humanPlayers: [{ id: 'human_0', name: 'You (Kopitiam Boss)' }],
         });
         setLocalMatch(startMatch(match));
+        setGameGeneration((g) => g + 1);
+        setKeyedClues([]);
         setChitUnfolded(false);
       }
     }
@@ -325,18 +348,10 @@ export default function App() {
     }
   }, [activePhase, activeView, authReady, firebaseUser]);
 
-  // Trigger celebratory confetti, audio fanfare/stinger, and spoken character voice on entering RESOLUTION
+  // Trigger celebratory confetti & audio fanfare/stinger on entering RESOLUTION
   useEffect(() => {
     if (activePhase === 'RESOLUTION' && activeView.currentRound?.outcome) {
-      const round = activeView.currentRound;
-      const accusedPlayer = round.accusedId
-        ? activeView.players.find((p) => p.id === round.accusedId)
-        : undefined;
-      const kakiPlayer = activeView.players.find(
-        (p) => round.publicRoles[p.id]?.slotId === 'thief'
-      );
-
-      if (round.outcome === 'CAUGHT') {
+      if (activeView.currentRound.outcome === 'CAUGHT') {
         soundFX.playCaseCrackedFanfare();
         try {
           confetti({
@@ -350,29 +365,15 @@ export default function App() {
       } else {
         soundFX.playHeistStinger();
       }
-
-      soundFX.speakResolutionOutcome({
-        outcome: round.outcome,
-        headline: round.resolutionHeadline || 'Case closed!',
-        accusedName: accusedPlayer?.name,
-        kakiName: kakiPlayer?.name,
-        singlish: effectiveSinglish,
-      });
     }
-  }, [
-    activePhase,
-    activeView.currentRound,
-    activeView.currentRound?.outcome,
-    activeView.players,
-    effectiveSinglish,
-  ]);
+  }, [activePhase, activeView.currentRound?.outcome]);
 
   // Reset chit cover unfold state when round or viewing seat changes
   useEffect(() => {
     setChitUnfolded(false);
   }, [activeView.currentRound?.roundNumber, localMatch.passAndPlayViewingSeat]);
 
-  // Start a new Local Match (Solo vs Bots or Pass-and-Play)
+  // Start a new Local Match (Solo vs Bots or Pass-and-Play) and rotate all person images
   const handleStartLocalMatch = useCallback(
     (overrideMode?: GameMode) => {
       soundFX.unlockOnUserGesture();
@@ -393,27 +394,21 @@ export default function App() {
 
       const created = createMatch({
         id: `local_${Date.now()}`,
-        code: targetMode === 'pass_and_play' ? 'PASS5' : 'SOLO5',
+        code: generateValidRoomCode(),
         mode: targetMode,
         rolePack,
         singlishEnabled: roomSinglishDefault,
         targetRounds,
         botDifficulty,
-        seed: rngSeed,
+        seed: rngSeed + gameGeneration + 1,
         humanPlayers,
       });
 
       const started = startMatch(created);
       setLocalMatch(started);
+      setGameGeneration((g) => g + 1);
+      setKeyedClues([]);
       setChitUnfolded(false);
-
-      if (auth.currentUser) {
-        createFirestoreRoom(started)
-          .then(() => setCloudSyncStatus('Room Synced to Firestore'))
-          .catch(() => {
-            // Logged by handleFirestoreError
-          });
-      }
     },
     [
       selectedMode,
@@ -425,6 +420,7 @@ export default function App() {
       targetRounds,
       botDifficulty,
       rngSeed,
+      gameGeneration,
     ]
   );
 
@@ -432,9 +428,11 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !firebaseUser || isOnlineActive) return;
     if (localMatch.status === 'IN_PROGRESS' || localMatch.status === 'COMPLETED') {
-      syncFirestoreRoomState(localMatch).catch(() => {
-        // Room might not exist yet if started before sign-in
-      });
+      syncFirestoreRoomState(localMatch)
+        .then(() => setCloudSyncStatus('Room Synced to Firestore'))
+        .catch(() => {
+          // Logged by handleFirestoreError
+        });
     }
   }, [
     authReady,
@@ -621,11 +619,7 @@ export default function App() {
       setOnlineView(data.view);
     } catch {
       // Static Firebase Hosting fallback: create room directly in client + Firestore
-      const alphabet = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
-      const fallbackCode = Array.from(
-        { length: 5 },
-        (_, i) => alphabet[(Date.now() + i * 7) % alphabet.length]
-      ).join('');
+      const fallbackCode = generateValidRoomCode();
       const created = createMatch({
         id: `room_${Date.now()}`,
         code: fallbackCode,
@@ -637,10 +631,6 @@ export default function App() {
         seed: rngSeed,
         humanPlayers: [{ id: 'human_0', name: onlinePlayerName.trim() || 'Kaki Host' }],
       });
-      setLocalMatch(created);
-      if (auth.currentUser) {
-        createFirestoreRoom(created).catch(() => {});
-      }
       setLocalMatch(startMatch(created));
     } finally {
       setOnlineLoading(false);
@@ -739,10 +729,6 @@ export default function App() {
   const handleBeginAccusation = () => {
     soundFX.unlockOnUserGesture();
     soundFX.playInspectorReveal();
-    const inspName =
-      activeView.players.find((p) => p.id === activeView.currentRound?.inspectorId)?.name ??
-      'Inspector';
-    soundFX.speakInspectorInterrogationStart(inspName, effectiveSinglish);
     if (isOnlineActive) {
       sendOnlineAction({ action: 'BEGIN_ACCUSATION' });
     } else {
@@ -750,20 +736,10 @@ export default function App() {
     }
   };
 
-  // Phase 3 (ACCUSATION): Inspector selects/guesses a suspect and hears their spoken alibi
+  // Phase 3 (ACCUSATION): Inspector selects a suspect
   const handleSelectSuspect = (suspectId: string) => {
     soundFX.unlockOnUserGesture();
     soundFX.playChitFlip();
-    const suspect = activeView.players.find((p) => p.id === suspectId);
-    const cue = activeView.currentRound?.banterCues[suspectId];
-    if (suspect && cue) {
-      soundFX.speakSuspectGuessAndAlibi(
-        suspect.name,
-        cue.line,
-        cue.tellStrength,
-        true
-      );
-    }
     if (isOnlineActive) {
       sendOnlineAction({ action: 'SELECT_SUSPECT', suspectId });
     } else {
@@ -771,6 +747,85 @@ export default function App() {
       if (!inspectorId) return;
       setLocalMatch((prev) => selectSuspect(prev, inspectorId, suspectId));
     }
+  };
+
+  // Key in a custom clue to help find (or bluff about) the Kaki
+  const handlePostKakiClue = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = clueInputText.trim();
+    if (!trimmed) return;
+    soundFX.unlockOnUserGesture();
+    soundFX.playChitFlip();
+
+    const myPlayer =
+      activeView.players.find((p) => p.id === activeView.myPlayerId) ??
+      activeView.players[0];
+    const myAvatar = getSeatPortraitUrl({
+      seatOrder: myPlayer?.seatOrder ?? 0,
+      gameGeneration,
+      isMySeat: true,
+      userCustomAvatar,
+    });
+
+    const newClue: KeyedInKakiClue = {
+      id: `clue_${Date.now()}`,
+      authorName: myPlayer?.name ?? 'You',
+      authorAvatarUrl: myAvatar,
+      text: trimmed,
+      targetSuspectId: clueTargetSuspectId,
+      roundNumber: activeView.currentRound?.roundNumber ?? 1,
+    };
+
+    setKeyedClues((prev) => [newClue, ...prev].slice(0, 8));
+    setClueInputText('');
+
+    // If the user explicitly linked a suspect and can control the Inspector during ACCUSATION, also target them
+    if (
+      clueTargetSuspectId !== 'auto' &&
+      activePhase === 'ACCUSATION' &&
+      canViewerControlInspector
+    ) {
+      handleSelectSuspect(clueTargetSuspectId);
+    }
+  };
+
+  // Helper: Check if a suspect matches any keyed-in clue in the current round
+  const getMatchingClueForSuspect = (
+    suspect: { id: string; name: string; seatOrder: number },
+    tellStrength?: string
+  ): KeyedInKakiClue | undefined => {
+    const roundNum = activeView.currentRound?.roundNumber ?? 1;
+    return keyedClues.find((c) => {
+      if (c.roundNumber !== roundNum) return false;
+      if (c.targetSuspectId === suspect.id) return true;
+      const lower = c.text.toLowerCase();
+      if (lower.includes(suspect.name.toLowerCase().split(' ')[0])) return true;
+      if (
+        lower.includes(`#${suspect.seatOrder + 1}`) ||
+        lower.includes(`seat ${suspect.seatOrder + 1}`)
+      ) {
+        return true;
+      }
+      if (
+        tellStrength === 'nervous' &&
+        (lower.includes('sweat') || lower.includes('nervous') || lower.includes('panic'))
+      ) {
+        return true;
+      }
+      if (
+        tellStrength === 'subtle' &&
+        (lower.includes('deflect') || lower.includes('blur') || lower.includes('point'))
+      ) {
+        return true;
+      }
+      if (
+        tellStrength === 'confident' &&
+        (lower.includes('steady') || lower.includes('confident') || lower.includes('vip'))
+      ) {
+        return true;
+      }
+      return false;
+    });
   };
 
   // Phase 3 (ACCUSATION): Inspector locks in accusation
@@ -858,7 +913,7 @@ export default function App() {
     if (!isOnlineActive) {
       const updated = createMatch({
         id: `seeded_${Date.now()}`,
-        code: 'SEED5',
+        code: generateValidRoomCode(),
         mode: selectedMode,
         rolePack,
         singlishEnabled: roomSinglishDefault,
@@ -897,26 +952,26 @@ export default function App() {
     : null;
 
   return (
-    <div className="min-h-screen bg-[#120D0A] text-[#FDF8F0] flex flex-col justify-between selection:bg-amber-500 selection:text-[#120D0A]">
+    <div className="min-h-screen bg-gradient-to-br from-[#1C1046] via-[#152058] to-[#0E2F56] text-white flex flex-col justify-between selection:bg-cyan-400 selection:text-[#160F38]">
       {/* Screen-Reader Live Region for Timer & Phase Announcements */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         { `${banner.step}: ${banner.title}. ${srTimerAnnouncement}` }
       </div>
 
-      {/* Compact Game Utility Bar (<= 10% viewport height, world-matched Kopitiam plaque styling) */}
-      <div className="w-full border-b border-amber-900/40 bg-[#18110D] px-3 sm:px-6 py-2.5">
+      {/* Compact Game Utility Bar (<= 10% viewport height, Tropical Pop-Arcade styling) */}
+      <div className="w-full border-b-2 border-cyan-400/40 bg-gradient-to-r from-[#231454] via-[#1B1D54] to-[#132954] px-3 sm:px-6 py-2.5 shadow-md">
         <div className="max-w-5xl mx-auto flex items-center justify-between gap-2">
           {/* Brand Title / Return to Lobby */}
           <button
             type="button"
             onClick={handleReturnToLobby}
-            className="text-left font-display font-extrabold text-sm sm:text-base tracking-tight text-amber-300 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
+            className="text-left font-display font-extrabold text-sm sm:text-base tracking-tight text-amber-300 hover:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
           >
             Catch the Kaki Lah
           </button>
 
           {/* Match Metadata (Unboxed text with typographic separators) */}
-          <div className="hidden md:flex items-center gap-2 text-xs text-[#C7B6A2] font-mono tabular-nums">
+          <div className="hidden md:flex items-center gap-2 text-xs text-cyan-200 font-mono tabular-nums">
             <span>{ROLE_PACKS[activeView.rolePack].name}</span>
             <span aria-hidden="true">·</span>
             <span>
@@ -944,8 +999,8 @@ export default function App() {
               aria-label={`Singlish Banter: ${effectiveSinglish ? 'On' : 'Plain English'}`}
               className={`min-h-[38px] px-2.5 py-1 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap ${
                 effectiveSinglish
-                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
-                  : 'bg-[#241912] border-amber-900/50 text-[#C7B6A2]'
+                  ? 'bg-pink-500/25 border-pink-400 text-pink-100'
+                  : 'bg-[#291B62] border-indigo-400/45 text-indigo-100'
               }`}
             >
               {effectiveSinglish ? 'Singlish: ON' : 'English: ON'}
@@ -956,20 +1011,38 @@ export default function App() {
                 type="button"
                 onClick={() => setInviteModalOpen(true)}
                 aria-label="Open Room Invite and QR Code"
-                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#241912] hover:bg-amber-900/40 border border-amber-700/50 text-amber-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#291B62] hover:bg-indigo-700/60 border border-cyan-400/50 text-cyan-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
-                <Share2 className="w-3.5 h-3.5" />
+                <Share2 className="w-3.5 h-3.5 text-cyan-300" />
                 <span>{activeView.code}</span>
               </button>
             )}
 
             <button
               type="button"
+              onClick={() => setAvatarModalOpen(true)}
+              aria-label="Open 3D Character Creator and Photo Upload"
+              className="min-h-[38px] px-2.5 py-1 rounded-xl bg-gradient-to-r from-fuchsia-600/40 to-cyan-600/40 hover:from-fuchsia-500/50 hover:to-cyan-500/50 border border-cyan-300/60 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+            >
+              {userCustomAvatar ? (
+                <img
+                  src={userCustomAvatar}
+                  alt="Your custom 3D character or photo"
+                  className="w-5 h-5 rounded-full object-cover border border-amber-300"
+                />
+              ) : (
+                <Camera className="w-3.5 h-3.5 text-amber-300" />
+              )}
+              <span>3D Character / Photo</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setHowToPlayOpen(true)}
               aria-label="Open How to Play Rules Drawer"
-              className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#241912] hover:bg-amber-900/40 border border-amber-800/50 text-amber-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+              className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#291B62] hover:bg-indigo-700/60 border border-amber-400/50 text-amber-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
             >
-              <HelpCircle className="w-3.5 h-3.5" />
+              <HelpCircle className="w-3.5 h-3.5 text-amber-300" />
               <span className="hidden sm:inline">How to Play</span>
             </button>
 
@@ -978,7 +1051,7 @@ export default function App() {
                 type="button"
                 onClick={() => signOutUser()}
                 aria-label="Sign Out of Firebase Cloud Sync"
-                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/60 border border-emerald-500/40 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-emerald-950/80 hover:bg-emerald-900/70 border border-emerald-400/50 text-emerald-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
                 <Cloud className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline max-w-[110px] truncate">
@@ -995,9 +1068,9 @@ export default function App() {
                   });
                 }}
                 aria-label="Sign in with Google for Firebase Cloud Persistence"
-                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#241912] hover:bg-amber-900/40 border border-amber-700/50 text-amber-200 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                className="min-h-[38px] px-2.5 py-1 rounded-xl bg-[#291B62] hover:bg-indigo-700/60 border border-cyan-400/45 text-cyan-100 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
               >
-                <LogIn className="w-3.5 h-3.5" />
+                <LogIn className="w-3.5 h-3.5 text-cyan-300" />
                 <span className="hidden sm:inline">Cloud Sign In</span>
               </button>
             )}
@@ -1010,7 +1083,7 @@ export default function App() {
                 soundFX.setMuted(nextMuted);
               }}
               aria-label={muted ? 'Unmute Sound Effects' : 'Mute Sound Effects'}
-              className="min-w-[38px] min-h-[38px] rounded-xl bg-[#241912] hover:bg-amber-900/40 border border-amber-800/50 flex items-center justify-center text-amber-200"
+              className="min-w-[38px] min-h-[38px] rounded-xl bg-[#291B62] hover:bg-indigo-700/60 border border-indigo-400/45 flex items-center justify-center text-cyan-200"
             >
               {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             </button>
@@ -1023,23 +1096,23 @@ export default function App() {
         {/* Single Unified Phase Banner */}
         <section
           aria-label="Current Game Phase Banner"
-          className="rounded-2xl border border-amber-500/35 bg-gradient-to-r from-[#241912] via-[#1C130E] to-[#241912] p-4 sm:p-5 shadow-lg"
+          className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-r from-[#361670] via-[#1F276D] to-[#133A63] p-4 sm:p-5 shadow-xl"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="font-mono text-xs font-bold tracking-wider text-amber-400">
+            <span className="font-mono text-xs font-bold tracking-wider text-amber-300">
               {banner.step}
             </span>
             {activePhase !== 'LOBBY' && (
-              <span className="font-mono tabular-nums text-xs font-semibold text-amber-200/90">
+              <span className="font-mono tabular-nums text-xs font-semibold text-cyan-200">
                 Round {activeView.currentRound?.roundNumber ?? 1} / {activeView.targetRounds} ·{' '}
                 {ROLE_PACKS[activeView.rolePack].name}
               </span>
             )}
           </div>
-          <h1 className="font-display font-extrabold text-xl sm:text-2xl text-[#FDF8F0] mt-1">
+          <h1 className="font-display font-extrabold text-xl sm:text-2xl text-white mt-1">
             {banner.title}
           </h1>
-          <p className="text-xs sm:text-sm text-[#D6C7B2] mt-1">{banner.instruction}</p>
+          <p className="text-xs sm:text-sm text-cyan-100 mt-1">{banner.instruction}</p>
         </section>
 
         {/* =====================================================================
@@ -1048,18 +1121,18 @@ export default function App() {
         {activePhase === 'LOBBY' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
             {/* Left Column: Title Emblem, One-Tap Practice Round CTA & Mode Configuration */}
-            <div className="lg:col-span-7 flex flex-col justify-between rounded-2xl border border-amber-900/50 bg-[#1A120D] p-5 sm:p-6 shadow-xl space-y-5">
+            <div className="lg:col-span-7 flex flex-col justify-between rounded-2xl border-2 border-indigo-400/45 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl space-y-5">
               <div className="space-y-4">
                 <KopitiamTitleEmblem className="w-full" />
 
                 {/* Primary Hero CTA: Practice Round vs Bots (data-start="true") */}
-                <div className="p-4 rounded-2xl bg-gradient-to-br from-amber-500/15 via-[#261A12] to-[#1A120D] border border-amber-500/40">
+                <div className="p-4 rounded-2xl bg-gradient-to-r from-[#3A176D] via-[#262169] to-[#163464] border-2 border-amber-400/60 shadow-md">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
-                      <div className="font-display font-bold text-base text-amber-200">
+                      <div className="font-display font-bold text-base text-amber-300">
                         First Time at the Kopitiam Table?
                       </div>
-                      <p className="text-xs text-[#D6C7B2] mt-0.5">
+                      <p className="text-xs text-cyan-100 mt-0.5">
                         Jump straight into an interactive 5-player practice match against 4 kopitiam bots.
                       </p>
                     </div>
@@ -1067,7 +1140,7 @@ export default function App() {
                       type="button"
                       data-start="true"
                       onClick={() => handleStartLocalMatch('solo_bots')}
-                      className="min-h-[48px] px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-sm sm:text-base shadow-lg transition-transform active:scale-98 whitespace-nowrap shrink-0"
+                      className="min-h-[48px] px-5 py-3 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-sm sm:text-base shadow-lg transition-transform active:scale-98 whitespace-nowrap shrink-0"
                     >
                       Practice Round vs Bots
                     </button>
@@ -1076,17 +1149,17 @@ export default function App() {
 
                 {/* Mode Selector Tabs: (a) Solo vs Bots, (b) Pass-and-Play, (c) Online Room */}
                 <div>
-                  <label className="block font-mono text-xs font-bold text-amber-400 mb-2">
+                  <label className="block font-mono text-xs font-bold text-cyan-300 mb-2">
                     SELECT GAME MODE
                   </label>
-                  <div className="grid grid-cols-3 gap-2 p-1.5 bg-[#120D0A] rounded-xl border border-amber-900/50">
+                  <div className="grid grid-cols-3 gap-2 p-1.5 bg-[#140E36] rounded-xl border border-indigo-400/45">
                     <button
                       type="button"
                       onClick={() => setSelectedMode('solo_bots')}
                       className={`min-h-[44px] px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                         selectedMode === 'solo_bots'
-                          ? 'bg-amber-500 text-[#120D0A] font-bold shadow'
-                          : 'text-[#D6C7B2] hover:text-amber-200'
+                          ? 'bg-gradient-to-r from-cyan-400 to-emerald-400 text-[#160F38] font-bold shadow'
+                          : 'text-indigo-100 hover:text-cyan-200'
                       }`}
                     >
                       <Bot className="w-4 h-4 shrink-0" />
@@ -1097,8 +1170,8 @@ export default function App() {
                       onClick={() => setSelectedMode('pass_and_play')}
                       className={`min-h-[44px] px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                         selectedMode === 'pass_and_play'
-                          ? 'bg-amber-500 text-[#120D0A] font-bold shadow'
-                          : 'text-[#D6C7B2] hover:text-amber-200'
+                          ? 'bg-gradient-to-r from-amber-400 to-orange-400 text-[#160F38] font-bold shadow'
+                          : 'text-indigo-100 hover:text-amber-200'
                       }`}
                     >
                       <Smartphone className="w-4 h-4 shrink-0" />
@@ -1109,8 +1182,8 @@ export default function App() {
                       onClick={() => setSelectedMode('online_room')}
                       className={`min-h-[44px] px-3 py-2 rounded-lg text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
                         selectedMode === 'online_room'
-                          ? 'bg-amber-500 text-[#120D0A] font-bold shadow'
-                          : 'text-[#D6C7B2] hover:text-amber-200'
+                          ? 'bg-gradient-to-r from-pink-400 to-rose-400 text-[#160F38] font-bold shadow'
+                          : 'text-indigo-100 hover:text-pink-200'
                       }`}
                     >
                       <Globe className="w-4 h-4 shrink-0" />
@@ -1122,17 +1195,17 @@ export default function App() {
                 {/* Role Pack, Rounds, Bot Difficulty & Singlish Controls */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block font-mono text-xs font-bold text-amber-400 mb-1.5">
+                    <label className="block font-mono text-xs font-bold text-cyan-300 mb-1.5">
                       ROLE PACK
                     </label>
-                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#120D0A] rounded-xl border border-amber-900/50">
+                    <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#140E36] rounded-xl border border-indigo-400/45">
                       <button
                         type="button"
                         onClick={() => setRolePack('singapore_heist')}
                         className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                           rolePack === 'singapore_heist'
-                            ? 'bg-amber-500/25 border border-amber-400 text-amber-200'
-                            : 'text-[#C7B6A2] hover:text-amber-200'
+                            ? 'bg-cyan-400/25 border border-cyan-300 text-white'
+                            : 'text-indigo-100 hover:text-cyan-200'
                         }`}
                       >
                         Singapore Heist
@@ -1142,8 +1215,8 @@ export default function App() {
                         onClick={() => setRolePack('classic_heritage')}
                         className={`min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
                           rolePack === 'classic_heritage'
-                            ? 'bg-amber-500/25 border border-amber-400 text-amber-200'
-                            : 'text-[#C7B6A2] hover:text-amber-200'
+                            ? 'bg-amber-400/25 border border-amber-300 text-white'
+                            : 'text-indigo-100 hover:text-amber-200'
                         }`}
                       >
                         Classic Heritage
@@ -1152,11 +1225,11 @@ export default function App() {
                   </div>
 
                   <div>
-                    <label className="block font-mono text-xs font-bold text-amber-400 mb-1.5">
+                    <label className="block font-mono text-xs font-bold text-cyan-300 mb-1.5">
                       MATCH LENGTH &amp; BOT LEVEL
                     </label>
                     <div className="flex items-center gap-2">
-                      <div className="grid grid-cols-2 gap-1 p-1 bg-[#120D0A] rounded-xl border border-amber-900/50 flex-1">
+                      <div className="grid grid-cols-2 gap-1 p-1 bg-[#140E36] rounded-xl border border-indigo-400/45 flex-1">
                         {([5, 10] as const).map((r) => (
                           <button
                             key={r}
@@ -1164,8 +1237,8 @@ export default function App() {
                             onClick={() => setTargetRounds(r)}
                             className={`min-h-[38px] px-2 py-1 rounded-lg text-xs font-mono font-bold transition-colors whitespace-nowrap ${
                               targetRounds === r
-                                ? 'bg-amber-500/25 border border-amber-400 text-amber-200'
-                                : 'text-[#C7B6A2]'
+                                ? 'bg-pink-500/30 border border-pink-300 text-white'
+                                : 'text-indigo-100'
                             }`}
                           >
                             {r} Rnds
@@ -1176,7 +1249,7 @@ export default function App() {
                         aria-label="Bot Difficulty"
                         value={botDifficulty}
                         onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
-                        className="min-h-[42px] px-2.5 py-1.5 rounded-xl bg-[#120D0A] border border-amber-900/50 text-xs font-semibold text-amber-200"
+                        className="min-h-[42px] px-2.5 py-1.5 rounded-xl bg-[#140E36] border border-cyan-400/45 text-xs font-semibold text-cyan-100"
                       >
                         <option value="easy">Easy Bots</option>
                         <option value="medium">Medium Bots</option>
@@ -1188,33 +1261,62 @@ export default function App() {
 
                 {/* Mode-Specific Setup Form */}
                 {selectedMode === 'solo_bots' && (
-                  <div className="p-4 rounded-xl bg-[#140E0A] border border-amber-900/40 space-y-3">
-                    <label
-                      htmlFor="solo-player-name"
-                      className="block text-xs font-semibold text-amber-200"
-                    >
-                      Your Kopitiam Seat Name (1 Human + 4 Bots)
-                    </label>
-                    <input
-                      id="solo-player-name"
-                      type="text"
-                      maxLength={24}
-                      value={soloPlayerName}
-                      onChange={(e) => setSoloPlayerName(e.target.value)}
-                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1D140E] border border-amber-800/60 text-sm text-[#FDF8F0]"
-                    />
+                  <div className="p-4 rounded-xl bg-[#16103C] border border-cyan-400/40 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="solo-player-name"
+                        className="block text-xs font-semibold text-cyan-100"
+                      >
+                        Your Kopitiam Seat Name &amp; 3D Character / Photo
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setAvatarModalOpen(true)}
+                        className="min-h-[32px] px-2.5 py-1 rounded-lg bg-pink-500/25 hover:bg-pink-500/35 border border-pink-400/60 text-pink-100 text-xs font-semibold flex items-center gap-1.5"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-amber-300" />
+                        <span>{userCustomAvatar ? 'Edit 3D Character' : 'Create 3D Character'}</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => setAvatarModalOpen(true)}
+                        title="Click to upload your photo or create a 3D character"
+                        className="w-11 h-11 rounded-xl overflow-hidden border-2 border-cyan-300 bg-[#23195A] shrink-0"
+                      >
+                        <img
+                          src={getSeatPortraitUrl({
+                            seatOrder: 0,
+                            gameGeneration,
+                            isMySeat: true,
+                            userCustomAvatar,
+                          })}
+                          alt="Your active seat portrait"
+                          className="w-full h-full object-cover object-top"
+                        />
+                      </button>
+                      <input
+                        id="solo-player-name"
+                        type="text"
+                        maxLength={24}
+                        value={soloPlayerName}
+                        onChange={(e) => setSoloPlayerName(e.target.value)}
+                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#221756] border border-indigo-400/50 text-sm text-white"
+                      />
+                    </div>
                     <button
                       type="button"
                       onClick={() => handleStartLocalMatch('solo_bots')}
-                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg transition-colors"
+                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-gradient-to-r from-cyan-400 via-teal-300 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 text-[#160F38] font-display font-extrabold text-base shadow-lg transition-colors"
                     >
-                      Start Solo Match vs 4 Bots
+                      Start Solo Match vs 4 Bots (New Portraits Every Game)
                     </button>
                   </div>
                 )}
 
                 {selectedMode === 'pass_and_play' && (
-                  <div className="p-4 rounded-xl bg-[#140E0A] border border-amber-900/40 space-y-3">
+                  <div className="p-4 rounded-xl bg-[#16103C] border border-amber-400/40 space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-amber-200">
                         Human Players Sharing This Device (Bots fill to 5)
@@ -1227,8 +1329,8 @@ export default function App() {
                             onClick={() => setPassAndPlayCount(cnt)}
                             className={`min-w-[36px] min-h-[36px] px-2.5 rounded-lg font-mono text-xs font-bold border ${
                               passAndPlayCount === cnt
-                                ? 'bg-amber-500 text-[#120D0A] border-amber-400'
-                                : 'bg-[#1D140E] text-amber-200 border-amber-900/50'
+                                ? 'bg-amber-400 text-[#160F38] border-amber-300'
+                                : 'bg-[#221756] text-indigo-100 border-indigo-400/45'
                             }`}
                           >
                             {cnt}P
@@ -1249,14 +1351,14 @@ export default function App() {
                             next[idx] = e.target.value;
                             setPassAndPlayNames(next);
                           }}
-                          className="min-h-[42px] px-3 py-1.5 rounded-xl bg-[#1D140E] border border-amber-800/60 text-xs text-[#FDF8F0]"
+                          className="min-h-[42px] px-3 py-1.5 rounded-xl bg-[#221756] border border-indigo-400/50 text-xs text-white"
                         />
                       ))}
                     </div>
                     <button
                       type="button"
                       onClick={() => handleStartLocalMatch('pass_and_play')}
-                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg transition-colors"
+                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-base shadow-lg transition-colors"
                     >
                       Start Pass-and-Play Table ({passAndPlayCount} Humans + {5 - passAndPlayCount} Bots)
                     </button>
@@ -1264,11 +1366,11 @@ export default function App() {
                 )}
 
                 {selectedMode === 'online_room' && !isOnlineActive && (
-                  <div className="p-4 rounded-xl bg-[#140E0A] border border-amber-900/40 space-y-3">
+                  <div className="p-4 rounded-xl bg-[#16103C] border border-pink-400/45 space-y-3">
                     <div>
                       <label
                         htmlFor="online-player-name"
-                        className="block text-xs font-semibold text-amber-200 mb-1"
+                        className="block text-xs font-semibold text-pink-200 mb-1"
                       >
                         Your Player Name (Sanitized &amp; Profanity-Filtered)
                       </label>
@@ -1278,14 +1380,14 @@ export default function App() {
                         maxLength={24}
                         value={onlinePlayerName}
                         onChange={(e) => setOnlinePlayerName(e.target.value)}
-                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#1D140E] border border-amber-800/60 text-sm text-[#FDF8F0]"
+                        className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#221756] border border-indigo-400/50 text-sm text-white"
                       />
                     </div>
 
                     {onlineError && (
                       <div
                         role="alert"
-                        className="p-2.5 rounded-xl bg-red-950/80 border border-red-500/60 text-xs text-red-200"
+                        className="p-2.5 rounded-xl bg-rose-950/85 border border-rose-400/70 text-xs text-rose-200"
                       >
                         {onlineError}
                       </div>
@@ -1296,7 +1398,7 @@ export default function App() {
                         type="button"
                         disabled={onlineLoading}
                         onClick={handleCreateOnlineRoom}
-                        className="min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-sm shadow-lg transition-colors"
+                        className="min-h-[48px] px-4 py-2.5 rounded-xl bg-gradient-to-r from-pink-400 via-rose-400 to-amber-400 hover:from-pink-300 hover:to-amber-300 text-[#160F38] font-display font-extrabold text-sm shadow-lg transition-colors"
                       >
                         {onlineLoading ? 'Creating...' : 'Create Online Room'}
                       </button>
@@ -1309,12 +1411,12 @@ export default function App() {
                           maxLength={5}
                           value={onlineJoinCode}
                           onChange={(e) => setOnlineJoinCode(e.target.value.toUpperCase())}
-                          className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#1D140E] border border-amber-700/60 font-mono uppercase text-sm text-amber-200"
+                          className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-[#221756] border border-cyan-400/50 font-mono uppercase text-sm text-amber-200"
                         />
                         <button
                           type="submit"
                           disabled={onlineLoading}
-                          className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#2B1E15] hover:bg-amber-900/50 border border-amber-500/50 text-amber-200 font-display font-bold text-sm shrink-0"
+                          className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#2E1F72] hover:bg-indigo-700/70 border border-cyan-400/50 text-cyan-100 font-display font-bold text-sm shrink-0"
                         >
                           Join
                         </button>
@@ -1324,10 +1426,10 @@ export default function App() {
                 )}
 
                 {selectedMode === 'online_room' && isOnlineActive && (
-                  <div className="p-4 rounded-xl bg-[#140E0A] border border-amber-500/50 space-y-3">
+                  <div className="p-4 rounded-xl bg-[#16103C] border border-cyan-400/50 space-y-3">
                     <div className="flex items-center justify-between">
                       <div>
-                        <div className="text-xs text-[#C7B6A2]">Online Room Active</div>
+                        <div className="text-xs text-cyan-200">Online Room Active</div>
                         <div className="font-mono font-bold text-2xl text-amber-300 tracking-widest">
                           {activeView.code}
                         </div>
@@ -1335,7 +1437,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setInviteModalOpen(true)}
-                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#271B14] border border-amber-500/40 text-amber-200 text-xs font-semibold flex items-center gap-1.5"
+                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-[#291B66] border border-cyan-400/45 text-cyan-100 text-xs font-semibold flex items-center gap-1.5"
                       >
                         <Share2 className="w-4 h-4" />
                         <span>Invite / QR</span>
@@ -1346,12 +1448,12 @@ export default function App() {
                       {activeView.players.map((p) => (
                         <div
                           key={p.id}
-                          className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#1E1510] border border-amber-900/40 text-xs"
+                          className="flex items-center justify-between px-3 py-2 rounded-lg bg-[#221756] border border-indigo-400/40 text-xs"
                         >
-                          <span className="font-semibold text-amber-100">
+                          <span className="font-semibold text-white">
                             Seat {p.seatOrder + 1}: {p.name}
                           </span>
-                          <span className="font-mono text-[#C7B6A2]">
+                          <span className="font-mono text-cyan-200">
                             {p.isBot ? `Bot (${p.botDifficulty})` : 'Human Connected'}
                           </span>
                         </div>
@@ -1361,7 +1463,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => sendOnlineAction({ action: 'START_MATCH' })}
-                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg transition-colors"
+                      className="w-full min-h-[48px] py-3 px-5 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-base shadow-lg transition-colors"
                     >
                       Deal Round 1 Chits Now
                     </button>
@@ -1370,24 +1472,33 @@ export default function App() {
               </div>
 
               {/* Clean Single-Line Control Hint at Bottom of Title Panel */}
-              <div className="pt-2 border-t border-amber-900/30 text-center text-xs text-[#B5A48F]">
+              <div className="pt-2 border-t border-indigo-400/30 text-center text-xs text-cyan-200/90">
                 Press Enter or Space to start Practice Round · Tap role cards on the right to inspect pack art
               </div>
             </div>
 
-            {/* Right Column: Live Role Pack Character Showcase (5 Stylized 3D-Look Cards) */}
-            <div className="lg:col-span-5 rounded-2xl border border-amber-900/50 bg-[#1A120D] p-5 sm:p-6 shadow-xl flex flex-col justify-between space-y-4">
+            {/* Right Column: Live Role Pack Character Showcase (5 Stylized 3D-Look Cards that change every new game) */}
+            <div className="lg:col-span-5 rounded-2xl border-2 border-indigo-400/45 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl flex flex-col justify-between space-y-4">
               <div>
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <h2 className="font-display font-bold text-lg text-amber-300">
                     {ROLE_PACKS[rolePack].name} Pack
                   </h2>
-                  <span className="font-mono text-xs text-amber-400">
-                    +{AUTHORITY_CASE_CRACKED_BONUS} VIP Bonus
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.unlockOnUserGesture();
+                      soundFX.playChitFlip();
+                      setGameGeneration((g) => g + 1);
+                    }}
+                    className="min-h-[32px] px-2.5 py-1 rounded-lg bg-[#2C1D6A] hover:bg-indigo-700/60 border border-cyan-400/50 text-cyan-100 text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-cyan-300" />
+                    <span>New Portraits (#{gameGeneration + 1})</span>
+                  </button>
                 </div>
-                <p className="text-xs text-[#D6C7B2] mt-0.5">
-                  {ROLE_PACKS[rolePack].tagline}
+                <p className="text-xs text-cyan-100 mt-0.5">
+                  {ROLE_PACKS[rolePack].tagline} · Character images rotate automatically every new game!
                 </p>
               </div>
 
@@ -1399,23 +1510,38 @@ export default function App() {
                     'authority_mid',
                     'inspector',
                   ] as const
-                ).map((slotId) => (
-                  <RoleCard3D
-                    key={slotId}
-                    role={getRoleDefinition(rolePack, slotId)}
-                    compact
-                  />
-                ))}
+                ).map((slotId) => {
+                  const rotated = getRotatedRolePortraitUrl(slotId, gameGeneration);
+                  return (
+                    <RoleCard3D
+                      key={slotId}
+                      role={getRoleDefinition(rolePack, slotId)}
+                      overrideImageUrl={rotated.imageUrl}
+                      personaBadge={rotated.personaName}
+                      compact
+                    />
+                  );
+                })}
               </div>
 
               {/* Featured 5th Role Card: The Kaki / The Thief */}
-              <RoleCard3D role={getRoleDefinition(rolePack, 'thief')} compact />
+              {(() => {
+                const rotatedKaki = getRotatedRolePortraitUrl('thief', gameGeneration);
+                return (
+                  <RoleCard3D
+                    role={getRoleDefinition(rolePack, 'thief')}
+                    overrideImageUrl={rotatedKaki.imageUrl}
+                    personaBadge={rotatedKaki.personaName}
+                    compact
+                  />
+                );
+              })()}
 
               {/* Firebase Firestore Cloud Persistence & Match History Panel */}
-              <div className="p-3.5 rounded-xl bg-[#140E0A] border border-amber-900/50 space-y-2.5">
+              <div className="p-3.5 rounded-xl bg-[#16103C] border border-cyan-400/40 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-mono font-bold text-amber-300">
-                    <Cloud className="w-3.5 h-3.5 text-amber-400" />
+                  <div className="flex items-center gap-1.5 text-xs font-mono font-bold text-cyan-300">
+                    <Cloud className="w-3.5 h-3.5 text-cyan-300" />
                     <span>FIREBASE FIRESTORE &amp; CLOUD HOSTING</span>
                   </div>
                   <span className="text-[11px] font-mono text-emerald-300">
@@ -1425,21 +1551,21 @@ export default function App() {
 
                 {firebaseUser ? (
                   <div className="space-y-2">
-                    <div className="text-xs text-[#D6C7B2]">
-                      Signed in as <strong className="text-amber-200">{firebaseUser.email || firebaseUser.displayName}</strong>. Completed matches &amp; rooms sync automatically to Firestore.
+                    <div className="text-xs text-indigo-100">
+                      Signed in as <strong className="text-amber-300">{firebaseUser.email || firebaseUser.displayName}</strong>. Completed matches &amp; rooms sync automatically to Firestore.
                     </div>
                     {cloudHistory.length > 0 ? (
                       <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
                         {cloudHistory.map((item) => (
                           <div
                             key={item.matchId}
-                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#1F1610] border border-amber-900/40 text-xs"
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#231858] border border-indigo-400/40 text-xs"
                           >
-                            <span className="truncate text-amber-100">
+                            <span className="truncate text-white">
                               #{item.rank} · {item.finalScore} pts ({item.targetRounds}R)
                             </span>
                             <div className="flex items-center gap-2 shrink-0">
-                              <span className="font-mono text-[11px] text-[#C7B6A2]">
+                              <span className="font-mono text-[11px] text-cyan-200">
                                 {item.correctAccusations}C / {item.heistsPulledOff}H
                               </span>
                               <button
@@ -1451,7 +1577,7 @@ export default function App() {
                                     .then(setCloudHistory)
                                     .catch(() => {});
                                 }}
-                                className="text-[#C7B6A2] hover:text-red-300"
+                                className="text-indigo-200 hover:text-rose-300"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -1460,14 +1586,14 @@ export default function App() {
                         ))}
                       </div>
                     ) : (
-                      <div className="text-[11px] text-[#B5A48F]">
+                      <div className="text-[11px] text-indigo-200">
                         No saved cloud matches yet—complete a 5 or 10 round match to record your standings in Firestore.
                       </div>
                     )}
                   </div>
                 ) : (
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-[11px] text-[#D6C7B2]">
+                    <p className="text-[11px] text-indigo-100">
                       Play immediately offline/locally, or sign in with Google to save rooms &amp; match history in Firebase Firestore.
                     </p>
                     <button
@@ -1477,7 +1603,7 @@ export default function App() {
                           setCloudSyncStatus('Sign-in cancelled');
                         });
                       }}
-                      className="min-h-[34px] px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="min-h-[34px] px-3 py-1 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/35 border border-cyan-300/60 text-cyan-100 text-xs font-semibold whitespace-nowrap shrink-0"
                     >
                       Sign In
                     </button>
@@ -1493,16 +1619,16 @@ export default function App() {
            ===================================================================== */}
         {activePhase === 'DRAW' && currentRound && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-7 rounded-2xl border border-amber-500/40 bg-[#1A120D] p-5 sm:p-6 shadow-xl space-y-5">
+            <div className="lg:col-span-7 rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl space-y-5">
               {selectedMode === 'pass_and_play' && (
-                <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-400/50 flex items-center justify-between gap-3">
+                <div className="p-3.5 rounded-xl bg-amber-500/20 border border-amber-400/60 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
                     <Users className="w-5 h-5 text-amber-300 shrink-0" />
                     <div>
                       <div className="text-xs font-mono uppercase text-amber-300">
                         PASS-AND-PLAY PRIVACY HANDOFF
                       </div>
-                      <div className="font-display font-bold text-base text-[#FDF8F0]">
+                      <div className="font-display font-bold text-base text-white">
                         Pass Device to:{' '}
                         {localMatch.players[localMatch.passAndPlayViewingSeat]?.name}
                       </div>
@@ -1514,35 +1640,27 @@ export default function App() {
                 </div>
               )}
 
-              {/* Single Shared Lazy-Loaded 3D Hero Stage: Kopitiam Chit Unfold */}
+              {/* Single Shared 3D Hero Stage: Kopitiam Chit Unfold */}
               <ErrorBoundary>
-                <Suspense
-                  fallback={
-                    <div className="w-full h-48 rounded-2xl bg-[#231811] border border-amber-900/40 flex items-center justify-center text-xs text-amber-200">
-                      Preparing Kopitiam Chit Stage...
-                    </div>
-                  }
-                >
-                  <LazyHeroStage3D
-                    mode="CHIT_UNFOLD"
-                    isUnfolded={chitUnfolded}
-                    role={mySecretRoleDef}
-                    force2DFallback={force2DFallback}
-                    onInteract={handleUnfoldChit}
-                  />
-                </Suspense>
+                <HeroStage3D
+                  mode="CHIT_UNFOLD"
+                  isUnfolded={chitUnfolded}
+                  role={mySecretRoleDef}
+                  force2DFallback={force2DFallback}
+                  onInteract={handleUnfoldChit}
+                />
               </ErrorBoundary>
 
               {/* Tap / Swipe Cover & Primary CTA */}
               {!chitUnfolded ? (
                 <div className="space-y-3 text-center">
-                  <p className="text-xs sm:text-sm text-[#D6C7B2]">
+                  <p className="text-xs sm:text-sm text-cyan-100">
                     Make sure nobody else is peeking at your screen, then tap below to unfold your secret chit.
                   </p>
                   <button
                     type="button"
                     onClick={handleUnfoldChit}
-                    className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg flex items-center justify-center gap-2 transition-colors"
+                    className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-base shadow-lg flex items-center justify-center gap-2 transition-colors"
                   >
                     <Eye className="w-5 h-5" />
                     <span>Tap to Unfold &amp; Peek at Secret Chit</span>
@@ -1550,13 +1668,13 @@ export default function App() {
                 </div>
               ) : (
                 <div className="space-y-4">
-                  <div className="p-4 rounded-xl bg-[#241912] border border-amber-400/50 flex items-center justify-between gap-3">
+                  <div className="p-4 rounded-xl bg-[#2A1B66] border border-cyan-400/50 flex items-center justify-between gap-3">
                     <div>
-                      <div className="text-xs font-mono text-amber-300">YOUR SECRET ROLE</div>
-                      <div className="font-display font-extrabold text-xl text-[#FDF8F0]">
+                      <div className="text-xs font-mono text-cyan-300">YOUR SECRET ROLE</div>
+                      <div className="font-display font-extrabold text-xl text-white">
                         {mySecretRoleDef?.displayName}
                       </div>
-                      <p className="text-xs text-[#D6C7B2] mt-0.5">
+                      <p className="text-xs text-indigo-100 mt-0.5">
                         {mySecretRoleDef?.description}
                       </p>
                     </div>
@@ -1564,14 +1682,14 @@ export default function App() {
                       <div className="text-lg font-bold text-amber-300">
                         {mySecretRoleDef?.basePoints} PTS
                       </div>
-                      <div className="text-[11px] text-[#C7B6A2]">Base Value</div>
+                      <div className="text-[11px] text-cyan-200">Base Value</div>
                     </div>
                   </div>
 
                   <button
                     type="button"
                     onClick={handleConfirmChitDrawn}
-                    className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg flex items-center justify-center gap-2 transition-colors"
+                    className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-gradient-to-r from-emerald-400 via-teal-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 text-[#160F38] font-display font-extrabold text-base shadow-lg flex items-center justify-center gap-2 transition-colors"
                   >
                     <EyeOff className="w-5 h-5" />
                     <span>
@@ -1587,23 +1705,49 @@ export default function App() {
             {/* Right Column: Your Secret Character Card (or Sealed Cover) */}
             <div className="lg:col-span-5">
               {chitUnfolded && mySecretRoleDef ? (
-                <RoleCard3D
-                  role={mySecretRoleDef}
-                  playerName={
-                    activeView.players.find((p) => p.id === activeView.myPlayerId)?.name ??
-                    'Your Seat'
-                  }
-                />
+                (() => {
+                  const myPlayer = activeView.players.find(
+                    (p) => p.id === activeView.myPlayerId
+                  );
+                  const mySeatAvatar = getSeatPortraitUrl({
+                    seatOrder: myPlayer?.seatOrder ?? 0,
+                    gameGeneration,
+                    isMySeat: true,
+                    userCustomAvatar,
+                  });
+                  const rotated = activeView.mySecretAssignment
+                    ? getRotatedRolePortraitUrl(
+                        activeView.mySecretAssignment.slotId,
+                        gameGeneration
+                      )
+                    : null;
+                  return (
+                    <RoleCard3D
+                      role={mySecretRoleDef}
+                      overrideImageUrl={userCustomAvatar || rotated?.imageUrl || null}
+                      playerAvatarUrl={mySeatAvatar}
+                      playerName={myPlayer?.name ?? 'Your Seat'}
+                    />
+                  );
+                })()
               ) : (
-                <div className="rounded-2xl border border-amber-900/50 bg-[#1A120D] p-6 text-center space-y-4 shadow-xl">
-                  <div className="w-20 h-20 mx-auto rounded-2xl bg-[#261B13] border-2 border-amber-500/40 flex items-center justify-center text-amber-400 font-mono font-bold text-3xl">
-                    ?
+                <div className="rounded-2xl border-2 border-indigo-400/45 bg-gradient-to-b from-[#231557] to-[#181342] p-6 text-center space-y-4 shadow-xl">
+                  <div className="w-20 h-20 mx-auto rounded-2xl overflow-hidden bg-[#2F1F74] border-2 border-cyan-400/60 flex items-center justify-center text-amber-300 font-mono font-bold text-3xl">
+                    {userCustomAvatar ? (
+                      <img
+                        src={userCustomAvatar}
+                        alt="Your custom photo or avatar"
+                        className="w-full h-full object-cover object-top"
+                      />
+                    ) : (
+                      '?'
+                    )}
                   </div>
-                  <h2 className="font-display font-bold text-lg text-amber-200">
+                  <h2 className="font-display font-bold text-lg text-amber-300">
                     Chit Currently Sealed
                   </h2>
-                  <p className="text-xs text-[#D6C7B2] leading-relaxed">
-                    Your role card will appear here as soon as you tap the unfold button. Other players’ roles remain strictly hidden on the server until Resolution.
+                  <p className="text-xs text-cyan-100 leading-relaxed">
+                    Your role card will appear here as soon as you tap the unfold button. You can also tap <strong>3D Character / Photo</strong> in the top bar anytime to build your 3D character!
                   </p>
                 </div>
               )}
@@ -1619,47 +1763,69 @@ export default function App() {
             <div className="lg:col-span-5">
               <RoleCard3D
                 role={getRoleDefinition(activeView.rolePack, 'inspector')}
+                overrideImageUrl={getSeatPortraitUrl({
+                  seatOrder: inspectorPlayer?.seatOrder ?? 0,
+                  gameGeneration,
+                  isMySeat: inspectorPlayer?.id === activeView.myPlayerId,
+                  userCustomAvatar,
+                })}
+                playerAvatarUrl={getSeatPortraitUrl({
+                  seatOrder: inspectorPlayer?.seatOrder ?? 0,
+                  gameGeneration,
+                  isMySeat: inspectorPlayer?.id === activeView.myPlayerId,
+                  userCustomAvatar,
+                })}
                 playerName={inspectorPlayer?.name ?? 'Inspector'}
               />
             </div>
 
-            <div className="lg:col-span-7 rounded-2xl border border-amber-500/40 bg-[#1A120D] p-5 sm:p-6 shadow-xl space-y-5">
+            <div className="lg:col-span-7 rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl space-y-5">
               <div className="space-y-2">
-                <div className="font-mono text-xs font-bold text-amber-400">
+                <div className="font-mono text-xs font-bold text-cyan-300">
                   PUBLIC BADGE REVEALED
                 </div>
-                <h2 className="font-display font-extrabold text-2xl text-[#FDF8F0]">
+                <h2 className="font-display font-extrabold text-2xl text-white">
                   {inspectorPlayer?.name} is the{' '}
                   {getRoleDefinition(activeView.rolePack, 'inspector').displayName}!
                 </h2>
-                <p className="text-sm text-[#D6C7B2] leading-relaxed">
-                  The other 4 seats hold <strong>3 Authorities</strong> and <strong>1 Kaki</strong>. None of the 4 suspects can reveal their chits—only their words and bluffing tells can guide the Inspector!
+                <p className="text-sm text-cyan-100 leading-relaxed">
+                  The other 4 seats hold <strong>3 Authorities</strong> and <strong>1 Kaki</strong>. None of the 4 suspects can reveal their chits—only their words, keyed-in clues, and bluffing tells can guide the Inspector!
                 </p>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 {activeView.players
                   .filter((p) => p.id !== currentRound.inspectorId)
-                  .map((suspect) => (
-                    <div
-                      key={suspect.id}
-                      className="p-3 rounded-xl bg-[#241912] border border-amber-900/50 text-center"
-                    >
-                      <div className="w-9 h-9 mx-auto rounded-lg bg-[#140E0A] border border-amber-500/30 flex items-center justify-center font-mono font-bold text-amber-300 mb-1.5">
-                        ?
+                  .map((suspect) => {
+                    const seatAvatar = getSeatPortraitUrl({
+                      seatOrder: suspect.seatOrder,
+                      gameGeneration,
+                      isMySeat: suspect.id === activeView.myPlayerId,
+                      userCustomAvatar,
+                    });
+                    return (
+                      <div
+                        key={suspect.id}
+                        className="p-3 rounded-xl bg-[#2B1B66] border border-cyan-400/40 text-center"
+                      >
+                        <img
+                          src={seatAvatar}
+                          alt={`${suspect.name} portrait`}
+                          className="w-12 h-12 mx-auto rounded-xl object-cover object-top border-2 border-amber-300/70 mb-1.5"
+                        />
+                        <div className="font-display font-bold text-xs text-white truncate">
+                          {suspect.name}
+                        </div>
+                        <div className="text-[11px] text-cyan-200">Hidden Suspect</div>
                       </div>
-                      <div className="font-display font-bold text-xs text-amber-100 truncate">
-                        {suspect.name}
-                      </div>
-                      <div className="text-[11px] text-[#C7B6A2]">Hidden Suspect</div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
 
               <button
                 type="button"
                 onClick={handleBeginAccusation}
-                className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-base shadow-lg transition-colors"
+                className="w-full min-h-[52px] py-3.5 px-6 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-base shadow-lg transition-colors"
               >
                 Start 45-Second Interrogation &amp; Accusation
               </button>
@@ -1673,16 +1839,16 @@ export default function App() {
         {activePhase === 'ACCUSATION' && currentRound && (
           <div className="space-y-5">
             {/* Timer & Inspector Status Bar */}
-            <div className="rounded-2xl border border-amber-500/40 bg-[#1A120D] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
+            <div className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-r from-[#27165E] via-[#1E205E] to-[#152E5B] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg">
               <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-xl bg-blue-950/90 border border-blue-400/50 flex items-center justify-center text-blue-300 shrink-0">
+                <div className="w-11 h-11 rounded-xl bg-sky-500/25 border-2 border-sky-300 flex items-center justify-center text-sky-200 shrink-0">
                   <RoleSymbolIcon symbolName="StarShield" className="w-6 h-6" />
                 </div>
                 <div>
-                  <div className="text-xs font-mono text-amber-300">
+                  <div className="text-xs font-mono font-bold text-amber-300">
                     ACTIVE INSPECTOR ON DUTY (500 PTS AT STAKE)
                   </div>
-                  <div className="font-display font-bold text-lg text-[#FDF8F0]">
+                  <div className="font-display font-bold text-lg text-white">
                     {inspectorPlayer?.name}{' '}
                     {canViewerControlInspector
                       ? '(Your Turn to Accuse!)'
@@ -1695,15 +1861,15 @@ export default function App() {
 
               {/* 45s Server-Backed Countdown Readout */}
               <div
-                className={`flex items-center gap-2.5 px-4 py-2.5 rounded-xl border font-mono tabular-nums ${
+                className={`flex items-center gap-2.5 px-4 py-2.5 rounded-xl border-2 font-mono tabular-nums ${
                   remainingSeconds <= 10
-                    ? 'bg-red-950/90 border-red-400 text-red-200'
-                    : 'bg-[#120D0A] border-amber-500/40 text-amber-300'
+                    ? 'bg-rose-950/90 border-rose-400 text-rose-200'
+                    : 'bg-[#140E36] border-cyan-400/50 text-amber-300'
                 }`}
               >
                 <Clock className="w-5 h-5 shrink-0" />
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider opacity-80">
+                  <div className="text-[10px] uppercase tracking-wider opacity-85">
                     DEADLINE
                   </div>
                   <div className="text-xl font-extrabold">{remainingSeconds}s</div>
@@ -1711,41 +1877,137 @@ export default function App() {
               </div>
             </div>
 
-            {/* 4 Hidden Suspect Cards with Probabilistic Banter / Tells */}
+            {/* Interactive "Key In Clue to Find the Kaki" Deduction Bar */}
+            <div className="rounded-2xl border-2 border-indigo-400/45 bg-gradient-to-b from-[#231557] to-[#181342] p-4 sm:p-5 space-y-3 shadow-lg">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Search className="w-4 h-4 text-cyan-300 shrink-0" />
+                  <span className="font-mono text-xs font-bold text-cyan-300">
+                    KEY IN CLUE TO FIND THE KAKI
+                  </span>
+                </div>
+                <span className="text-xs text-indigo-100">
+                  Enter a clue (e.g. &ldquo;Sweating tell&rdquo;, &ldquo;Seat #2&rdquo;, or pick a suspect) to flag matching suspects!
+                </span>
+              </div>
+
+              <form
+                onSubmit={handlePostKakiClue}
+                className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+              >
+                <select
+                  aria-label="Suspect Linked to Clue"
+                  value={clueTargetSuspectId}
+                  onChange={(e) => setClueTargetSuspectId(e.target.value)}
+                  className="min-h-[44px] px-3 py-2 rounded-xl bg-[#140E36] border border-cyan-400/45 text-xs font-semibold text-cyan-100 shrink-0"
+                >
+                  <option value="auto">Auto-Match Clue Text</option>
+                  {activeView.players
+                    .filter((p) => p.id !== currentRound.inspectorId)
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        Suspect #{s.seatOrder + 1}: {s.name}
+                      </option>
+                    ))}
+                </select>
+
+                <input
+                  type="text"
+                  aria-label="Key in clue to find the Kaki"
+                  placeholder="Type a clue to find the Kaki (e.g. 'Watch who is sweating or deflecting!')"
+                  maxLength={120}
+                  value={clueInputText}
+                  onChange={(e) => setClueInputText(e.target.value)}
+                  className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl bg-[#140E36] border border-cyan-400/45 text-xs sm:text-sm text-white"
+                />
+
+                <button
+                  type="submit"
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-400 to-emerald-400 hover:from-cyan-300 hover:to-emerald-300 text-[#160F38] font-display font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 shrink-0 shadow"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Post Clue</span>
+                </button>
+              </form>
+
+              {keyedClues.filter((c) => c.roundNumber === currentRound.roundNumber).length > 0 && (
+                <div className="pt-2 border-t border-indigo-400/35 space-y-1.5">
+                  <div className="text-[11px] font-mono text-amber-300">
+                    ACTIVE CLUE BOARD (ROUND {currentRound.roundNumber}):
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {keyedClues
+                      .filter((c) => c.roundNumber === currentRound.roundNumber)
+                      .map((clue) => (
+                        <div
+                          key={clue.id}
+                          className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#2C1D6B] border border-cyan-300/60 text-xs text-white"
+                        >
+                          <img
+                            src={clue.authorAvatarUrl}
+                            alt={clue.authorName}
+                            className="w-5 h-5 rounded-full object-cover border border-amber-300 shrink-0"
+                          />
+                          <span className="font-semibold text-amber-300">{clue.authorName}:</span>
+                          <span>“{clue.text}”</span>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 4 Hidden Suspect Cards with Rotated Portraits, Custom Avatar Support & Probabilistic Banter / Tells */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {activeView.players
                 .filter((p) => p.id !== currentRound.inspectorId)
                 .map((suspect) => {
                   const cue = currentRound.banterCues[suspect.id];
                   const isSelected = currentRound.selectedSuspectId === suspect.id;
+                  const seatPortrait = getSeatPortraitUrl({
+                    seatOrder: suspect.seatOrder,
+                    gameGeneration,
+                    isMySeat: suspect.id === activeView.myPlayerId,
+                    userCustomAvatar,
+                  });
+                  const matchedClue = getMatchingClueForSuspect(suspect, cue?.tellStrength);
 
                   return (
                     <div
                       key={suspect.id}
-                      className={`rounded-2xl border p-4 sm:p-5 transition-all flex flex-col justify-between gap-4 ${
+                      className={`rounded-2xl border-2 p-4 sm:p-5 transition-all flex flex-col justify-between gap-4 ${
                         isSelected
-                          ? 'bg-[#2A1D14] border-amber-400 ring-2 ring-amber-400/50 shadow-xl'
-                          : 'bg-[#1A120D] border-amber-900/50 hover:border-amber-500/50 shadow-md'
+                          ? 'bg-gradient-to-b from-[#3A1A78] to-[#231757] border-amber-300 ring-2 ring-amber-300/60 shadow-xl'
+                          : matchedClue
+                          ? 'bg-gradient-to-b from-[#311A6E] to-[#1D164F] border-cyan-300 shadow-lg'
+                          : 'bg-gradient-to-b from-[#251659] to-[#181342] border-indigo-400/45 hover:border-cyan-400/60 shadow-md'
                       }`}
                     >
                       <div className="space-y-3">
                         <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="w-10 h-10 rounded-xl bg-[#271C15] border border-amber-500/30 flex items-center justify-center font-mono font-bold text-amber-300 shrink-0">
-                              #{suspect.seatOrder + 1}
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-[#2E1E6E] border-2 border-cyan-300/60 shrink-0">
+                              <img
+                                src={seatPortrait}
+                                alt={`${suspect.name} portrait`}
+                                className="w-full h-full object-cover object-top"
+                              />
+                              <span className="absolute bottom-0 right-0 px-1 rounded-tl bg-[#160F38]/95 font-mono text-[10px] font-bold text-amber-300">
+                                #{suspect.seatOrder + 1}
+                              </span>
                             </div>
                             <div className="min-w-0">
-                              <h3 className="font-display font-bold text-base text-[#FDF8F0] truncate">
+                              <h3 className="font-display font-bold text-base text-white truncate">
                                 {suspect.name}
                               </h3>
-                              <div className="text-xs text-[#C7B6A2] font-mono tabular-nums">
+                              <div className="text-xs text-cyan-200 font-mono tabular-nums">
                                 Match Score: {suspect.totalScore} pts · Role Hidden
                               </div>
                             </div>
                           </div>
 
                           {cue && (
-                            <span className="text-xs font-mono text-amber-300/90 shrink-0">
+                            <span className="text-xs font-mono font-bold text-amber-300 shrink-0">
                               {cue.tellStrength === 'nervous'
                                 ? 'Sweating Tell'
                                 : cue.tellStrength === 'confident'
@@ -1755,30 +2017,20 @@ export default function App() {
                           )}
                         </div>
 
-                        {/* Banter Speech Bubble + Interactive Hear Voice Button */}
-                        {cue && (
-                          <div className="p-3 rounded-xl bg-[#120D0A] border border-amber-900/40 flex items-start justify-between gap-2.5">
-                            <blockquote className="text-xs sm:text-sm italic text-amber-100 leading-relaxed">
-                              “{cue.line}”
-                            </blockquote>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                soundFX.unlockOnUserGesture();
-                                soundFX.speakSuspectGuessAndAlibi(
-                                  suspect.name,
-                                  cue.line,
-                                  cue.tellStrength,
-                                  false
-                                );
-                              }}
-                              aria-label={`Hear ${suspect.name}'s voice alibi`}
-                              className="min-h-[34px] px-2.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200 text-[11px] font-mono font-semibold flex items-center gap-1 shrink-0 transition-colors"
-                            >
-                              <Volume2 className="w-3.5 h-3.5" />
-                              <span>Voice</span>
-                            </button>
+                        {matchedClue && (
+                          <div className="px-2.5 py-1 rounded-lg bg-cyan-500/25 border border-cyan-300/70 text-[11px] font-mono text-cyan-100 flex items-center gap-1.5">
+                            <Search className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                            <span className="truncate">
+                              Matches Clue: “{matchedClue.text}”
+                            </span>
                           </div>
+                        )}
+
+                        {/* Banter Speech Bubble */}
+                        {cue && (
+                          <blockquote className="p-3 rounded-xl bg-[#140E36] border border-indigo-400/40 text-xs sm:text-sm italic text-cyan-100 leading-relaxed">
+                            “{cue.line}”
+                          </blockquote>
                         )}
                       </div>
 
@@ -1790,10 +2042,10 @@ export default function App() {
                         aria-pressed={isSelected}
                         className={`w-full min-h-[44px] py-2.5 px-4 rounded-xl font-display font-bold text-xs sm:text-sm transition-colors ${
                           isSelected
-                            ? 'bg-amber-400 text-[#120D0A]'
+                            ? 'bg-gradient-to-r from-amber-300 to-orange-400 text-[#160F38]'
                             : canViewerControlInspector
-                            ? 'bg-[#291D15] hover:bg-amber-500/25 border border-amber-500/40 text-amber-200'
-                            : 'bg-[#1F1610] text-[#9E8E7B] cursor-not-allowed'
+                            ? 'bg-[#2E1E6E] hover:bg-indigo-700/70 border border-cyan-400/50 text-cyan-100'
+                            : 'bg-[#1D1546] text-indigo-300/70 cursor-not-allowed'
                         }`}
                       >
                         {isSelected
@@ -1808,8 +2060,8 @@ export default function App() {
             </div>
 
             {/* Single Primary CTA: Lock In Accusation */}
-            <div className="rounded-2xl border border-amber-500/40 bg-[#1A120D] p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
-              <div className="text-xs sm:text-sm text-[#D6C7B2]">
+            <div className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-r from-[#27165E] to-[#17285A] p-4 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-lg">
+              <div className="text-xs sm:text-sm text-cyan-100">
                 {currentRound.selectedSuspectId ? (
                   <>
                     Targeting{' '}
@@ -1833,8 +2085,8 @@ export default function App() {
                 onClick={handleLockInAccusation}
                 className={`w-full sm:w-auto min-h-[48px] px-6 py-3 rounded-xl font-display font-extrabold text-sm sm:text-base transition-colors whitespace-nowrap ${
                   canViewerControlInspector && currentRound.selectedSuspectId
-                    ? 'bg-amber-500 hover:bg-amber-400 text-[#120D0A] shadow-lg'
-                    : 'bg-[#291D15] text-[#8E7F6E] cursor-not-allowed'
+                    ? 'bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] shadow-lg'
+                    : 'bg-[#241A54] text-indigo-300/60 cursor-not-allowed'
                 }`}
               >
                 Lock In Accusation Now
@@ -1848,29 +2100,21 @@ export default function App() {
            ===================================================================== */}
         {activePhase === 'RESOLUTION' && currentRound && (
           <div className="space-y-5">
-            {/* Shared Lazy-Loaded 3D Hero Stage: Heist vs Case Cracked */}
+            {/* Shared 3D Hero Stage: Heist vs Case Cracked */}
             <ErrorBoundary>
-              <Suspense
-                fallback={
-                  <div className="w-full h-48 rounded-2xl bg-[#231811] border border-amber-900/40 flex items-center justify-center text-xs text-amber-200">
-                    Revealing Round Verdict...
-                  </div>
-                }
-              >
-                <LazyHeroStage3D
-                  mode="RESOLUTION_HEIST"
-                  outcome={currentRound.outcome}
-                  force2DFallback={force2DFallback}
-                />
-              </Suspense>
+              <HeroStage3D
+                mode="RESOLUTION_HEIST"
+                outcome={currentRound.outcome}
+                force2DFallback={force2DFallback}
+              />
             </ErrorBoundary>
 
             {/* Verdict Banner */}
             <div
-              className={`rounded-2xl border p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+              className={`rounded-2xl border-2 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-lg ${
                 currentRound.outcome === 'CAUGHT'
-                  ? 'bg-emerald-950/60 border-emerald-400/60'
-                  : 'bg-red-950/60 border-red-400/60'
+                  ? 'bg-emerald-950/75 border-emerald-400'
+                  : 'bg-rose-950/75 border-rose-400'
               }`}
             >
               <div className="space-y-1">
@@ -1881,65 +2125,38 @@ export default function App() {
                     ? '45s TIMER EXPIRED · KAKI ESCAPED WITH 500 PTS!'
                     : 'WRONG ACCUSATION · KAKI STOLE 500 PTS!'}
                 </div>
-                <h2 className="font-display font-extrabold text-xl text-[#FDF8F0]">
+                <h2 className="font-display font-extrabold text-xl text-white">
                   “{currentRound.resolutionHeadline}”
                 </h2>
-                {liveVoiceLine && (
-                  <div className="text-xs text-amber-200/90 font-mono flex items-center gap-1.5 pt-0.5">
-                    <Volume2 className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                    <span className="truncate">Spoken: {liveVoiceLine}</span>
-                  </div>
-                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => {
-                    soundFX.unlockOnUserGesture();
-                    const accusedPlayer = currentRound.accusedId
-                      ? activeView.players.find((p) => p.id === currentRound.accusedId)
-                      : undefined;
-                    const kakiPlayer = activeView.players.find(
-                      (p) => currentRound.publicRoles[p.id]?.slotId === 'thief'
-                    );
-                    if (currentRound.outcome) {
-                      soundFX.speakResolutionOutcome({
-                        outcome: currentRound.outcome,
-                        headline: currentRound.resolutionHeadline || 'Case closed!',
-                        accusedName: accusedPlayer?.name,
-                        kakiName: kakiPlayer?.name,
-                        singlish: effectiveSinglish,
-                      });
-                    }
-                  }}
-                  aria-label="Replay Catch Verdict Voice"
-                  className="min-h-[48px] px-4 py-2.5 rounded-xl bg-[#241912] hover:bg-amber-900/40 border border-amber-400/50 text-amber-200 font-display font-bold text-xs sm:text-sm flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Volume2 className="w-4 h-4" />
-                  <span>Replay Voice</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleAdvanceFromResolutionOrSummary}
-                  className="min-h-[48px] px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-sm sm:text-base shadow-lg whitespace-nowrap shrink-0"
-                >
-                  View Round Standings Recap
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleAdvanceFromResolutionOrSummary}
+                className="min-h-[48px] px-6 py-3 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-sm sm:text-base shadow-lg whitespace-nowrap shrink-0"
+              >
+                View Round Standings Recap
+              </button>
             </div>
 
-            {/* All 5 Revealed Role Cards */}
+            {/* All 5 Revealed Role Cards (Using Per-Game Rotated Portraits & Custom User Photo/Avatar) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
               {activeView.players.map((player) => {
                 const pubRole = currentRound.publicRoles[player.id];
                 const slotId = pubRole?.slotId ?? 'thief';
                 const roleDef = getRoleDefinition(activeView.rolePack, slotId);
+                const seatPortrait = getSeatPortraitUrl({
+                  seatOrder: player.seatOrder,
+                  gameGeneration,
+                  isMySeat: player.id === activeView.myPlayerId,
+                  userCustomAvatar,
+                });
                 return (
                   <RoleCard3D
                     key={player.id}
                     role={roleDef}
+                    overrideImageUrl={seatPortrait}
+                    playerAvatarUrl={seatPortrait}
                     playerName={player.name}
                     pointsAwarded={pubRole?.pointsAwarded ?? 0}
                     compact
@@ -1955,13 +2172,13 @@ export default function App() {
             PHASE 5: ROUND_SUMMARY (SCOREBOARD & NEXT ROUND CTA)
            ===================================================================== */}
         {activePhase === 'ROUND_SUMMARY' && currentRound && (
-          <div className="rounded-2xl border border-amber-500/40 bg-[#1A120D] p-5 sm:p-6 shadow-xl space-y-5">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-amber-900/40">
+          <div className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-indigo-400/35">
               <div>
                 <h2 className="font-display font-extrabold text-xl text-amber-300">
                   End of Round {currentRound.roundNumber} Standings
                 </h2>
-                <p className="text-xs text-[#D6C7B2] mt-0.5">
+                <p className="text-xs text-cyan-100 mt-0.5">
                   Tie-break order: Total Points, then Most Correct Accusations as Inspector, then Shared Rank.
                 </p>
               </div>
@@ -1969,7 +2186,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleAdvanceFromResolutionOrSummary}
-                className="min-h-[48px] px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-sm sm:text-base shadow-lg whitespace-nowrap"
+                className="min-h-[48px] px-6 py-3 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-sm sm:text-base shadow-lg whitespace-nowrap"
               >
                 {activeView.currentRound &&
                 activeView.currentRound.roundNumber >= activeView.targetRounds
@@ -1988,17 +2205,17 @@ export default function App() {
                 return (
                   <div
                     key={st.playerId}
-                    className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#231811] border border-amber-900/40"
+                    className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-[#2A1B66] border border-indigo-400/45"
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-9 h-9 rounded-lg bg-[#140E0A] border border-amber-500/40 flex items-center justify-center font-mono font-bold text-sm text-amber-300 shrink-0">
+                      <div className="w-9 h-9 rounded-lg bg-[#140E36] border border-cyan-400/50 flex items-center justify-center font-mono font-bold text-sm text-amber-300 shrink-0">
                         #{st.rank}
                       </div>
                       <div className="min-w-0">
-                        <div className="font-display font-bold text-sm sm:text-base text-[#FDF8F0] truncate">
+                        <div className="font-display font-bold text-sm sm:text-base text-white truncate">
                           {st.name}
                         </div>
-                        <div className="text-xs text-[#C7B6A2] truncate">
+                        <div className="text-xs text-cyan-100 truncate">
                           Round Role: {roleDef?.displayName ?? 'Hidden'} (+
                           {pubRole?.pointsAwarded ?? 0} pts) · Catches: {st.correctAccusations} · Heists: {st.successfulStealsAndEscapes}
                         </div>
@@ -2027,26 +2244,26 @@ export default function App() {
               {activeView.awards.map((award) => (
                 <div
                   key={award.key}
-                  className="rounded-2xl border border-amber-500/45 bg-gradient-to-b from-[#261B13] to-[#18110D] p-5 shadow-xl flex flex-col justify-between gap-3"
+                  className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#311A6E] to-[#1A1344] p-5 shadow-xl flex flex-col justify-between gap-3"
                 >
                   <div>
-                    <div className="flex items-center justify-between text-amber-400 mb-2">
+                    <div className="flex items-center justify-between text-amber-300 mb-2">
                       <span className="font-mono text-xs font-bold uppercase">
                         KOPITIAM TITLE AWARD
                       </span>
                       <Award className="w-5 h-5" />
                     </div>
-                    <h3 className="font-display font-extrabold text-lg text-[#FDF8F0]">
+                    <h3 className="font-display font-extrabold text-lg text-white">
                       {effectiveSinglish ? award.singlishTitle : award.title}
                     </h3>
-                    <p className="text-xs text-[#D6C7B2] mt-1">{award.description}</p>
+                    <p className="text-xs text-cyan-100 mt-1">{award.description}</p>
                   </div>
 
-                  <div className="pt-3 border-t border-amber-900/40 flex items-center justify-between">
+                  <div className="pt-3 border-t border-indigo-400/35 flex items-center justify-between">
                     <div className="font-display font-bold text-sm text-amber-200 truncate">
                       {award.winnerNames.join(' & ')}
                     </div>
-                    <span className="font-mono tabular-nums text-xs font-bold text-amber-400 shrink-0">
+                    <span className="font-mono tabular-nums text-xs font-bold text-cyan-300 shrink-0">
                       {award.metricLabel}
                     </span>
                   </div>
@@ -2055,13 +2272,13 @@ export default function App() {
             </div>
 
             {/* Final Standings Table + Primary Rematch CTA */}
-            <div className="rounded-2xl border border-amber-500/40 bg-[#1A120D] p-5 sm:p-6 shadow-xl space-y-5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-amber-900/40">
+            <div className="rounded-2xl border-2 border-cyan-400/50 bg-gradient-to-b from-[#231557] to-[#181342] p-5 sm:p-6 shadow-xl space-y-5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-indigo-400/35">
                 <div>
                   <h2 className="font-display font-extrabold text-xl text-amber-300">
                     Final Match Leaderboard ({activeView.targetRounds} Rounds)
                   </h2>
-                  <p className="text-xs text-[#D6C7B2] mt-0.5">
+                  <p className="text-xs text-cyan-100 mt-0.5">
                     Balanced rotation complete—every player served as Inspector and Kaki equally often!
                   </p>
                 </div>
@@ -2071,7 +2288,7 @@ export default function App() {
                     type="button"
                     data-start="true"
                     onClick={handleRematch}
-                    className="min-h-[48px] px-6 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#120D0A] font-display font-extrabold text-sm sm:text-base shadow-lg flex items-center gap-2"
+                    className="min-h-[48px] px-6 py-3 rounded-xl bg-gradient-to-r from-amber-400 via-orange-400 to-pink-500 hover:from-amber-300 hover:to-pink-400 text-[#160F38] font-display font-extrabold text-sm sm:text-base shadow-lg flex items-center gap-2"
                   >
                     <RotateCcw className="w-4 h-4" />
                     <span>Play Rematch</span>
@@ -2085,19 +2302,19 @@ export default function App() {
                     key={st.playerId}
                     className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border ${
                       st.rank === 1
-                        ? 'bg-amber-500/15 border-amber-400'
-                        : 'bg-[#231811] border-amber-900/40'
+                        ? 'bg-gradient-to-r from-amber-400/25 to-pink-500/20 border-amber-300'
+                        : 'bg-[#2A1B66] border-indigo-400/45'
                     }`}
                   >
                     <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-9 h-9 rounded-lg bg-[#140E0A] border border-amber-500/40 flex items-center justify-center font-mono font-bold text-sm text-amber-300 shrink-0">
+                      <div className="w-9 h-9 rounded-lg bg-[#140E36] border border-cyan-400/50 flex items-center justify-center font-mono font-bold text-sm text-amber-300 shrink-0">
                         #{st.rank}
                       </div>
                       <div className="min-w-0">
-                        <div className="font-display font-bold text-sm sm:text-base text-[#FDF8F0] truncate">
+                        <div className="font-display font-bold text-sm sm:text-base text-white truncate">
                           {st.name}
                         </div>
-                        <div className="text-xs text-[#C7B6A2] font-mono tabular-nums">
+                        <div className="text-xs text-cyan-100 font-mono tabular-nums">
                           Catches: {st.correctAccusations} · Wrong/Timeouts: {st.wrongAccusations} · Kaki Heists: {st.successfulStealsAndEscapes}
                         </div>
                       </div>
@@ -2126,6 +2343,23 @@ export default function App() {
         isOpen={inviteModalOpen}
         onClose={() => setInviteModalOpen(false)}
         roomCode={activeView.code}
+      />
+
+      {/* Custom Player Photo Upload & Kopitiam Avatar Picker Modal (usable in Lobby & mid-game) */}
+      <AvatarPhotoModal
+        isOpen={avatarModalOpen}
+        onClose={() => setAvatarModalOpen(false)}
+        currentAvatarUrl={userCustomAvatar}
+        onSelectAvatar={(url) => setUserCustomAvatar(url)}
+        onShuffleGamePortraits={() => {
+          soundFX.unlockOnUserGesture();
+          soundFX.playChitFlip();
+          setGameGeneration((g) => g + 1);
+        }}
+        playerName={
+          activeView.players.find((p) => p.id === activeView.myPlayerId)?.name ??
+          soloPlayerName
+        }
       />
 
       {/* Non-Production Dev Verification Panel */}

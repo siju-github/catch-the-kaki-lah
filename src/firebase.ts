@@ -174,11 +174,73 @@ export interface FirestoreMatchHistoryDoc {
 }
 
 /**
+ * Valid 32-character room code alphabet (strictly excludes 0, O, 1, I)
+ * matching `isValidRoomCode` in `firestore.rules` and `firebase-blueprint.json`.
+ */
+const ROOM_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const VALID_ROOM_CODE_REGEX = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$/;
+
+/**
+ * Generates a fresh 5-character collision-safe room code from ROOM_CODE_ALPHABET.
+ */
+export function generateValidRoomCode(): string {
+  const bytes = new Uint32Array(5);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 5; i++) {
+      bytes[i] = Math.floor(Math.random() * 0xffffffff);
+    }
+  }
+  let code = '';
+  for (let i = 0; i < 5; i++) {
+    code += ROOM_CODE_ALPHABET[bytes[i] % ROOM_CODE_ALPHABET.length];
+  }
+  return code;
+}
+
+/**
+ * Guarantees any room code string conforms to `^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{5}$`
+ * by replacing forbidden characters (`0`->`2`, `O`->`P`, `1`->`3`, `I`->`J`).
+ */
+export function normalizeFirestoreRoomCode(rawCode: string): string {
+  const upper = (rawCode || '').toUpperCase().trim();
+  if (VALID_ROOM_CODE_REGEX.test(upper)) {
+    return upper;
+  }
+  const charMap: Record<string, string> = {
+    '0': '2',
+    O: 'P',
+    '1': '3',
+    I: 'J',
+  };
+  let cleaned = '';
+  for (const ch of upper) {
+    const mapped = charMap[ch] ?? ch;
+    if (ROOM_CODE_ALPHABET.includes(mapped)) {
+      cleaned += mapped;
+    }
+  }
+  while (cleaned.length < 5) {
+    cleaned += ROOM_CODE_ALPHABET[(cleaned.length * 7 + 3) % ROOM_CODE_ALPHABET.length];
+  }
+  return cleaned.slice(0, 5);
+}
+
+// Track created and completed rooms in memory so updateDoc never races ahead of setDoc
+// and never attempts to mutate a room that has already reached terminal COMPLETED status.
+const roomCreationInFlight = new Map<string, Promise<boolean>>();
+const createdRoomsInSession = new Set<string>();
+const completedRoomsInSession = new Set<string>();
+const lastSyncedSignature = new Map<string, string>();
+
+/**
  * Extracts a schema-compliant FirestoreRoomDoc from a MatchState.
  * Notice: `revealedRolesSummary` is strictly empty (`""`) prior to RESOLUTION
  * so hidden roles are never leaked in the public room document!
  */
 export function buildFirestoreRoomPayload(match: MatchState, hostUid: string) {
+  const code = normalizeFirestoreRoomCode(match.code);
   const r = match.currentRoundState;
   const phase: GamePhase = r ? r.phase : 'LOBBY';
 
@@ -209,7 +271,7 @@ export function buildFirestoreRoomPayload(match: MatchState, hostUid: string) {
   }
 
   return {
-    code: match.code.toUpperCase().slice(0, 5),
+    code,
     hostUid,
     hostName: clampString(match.players[0]?.name, 32, 'Kopitiam Host'),
     rolePack: match.rolePack,
@@ -241,36 +303,92 @@ export function buildFirestoreRoomPayload(match: MatchState, hostUid: string) {
   };
 }
 
+function computeSyncSignature(p: ReturnType<typeof buildFirestoreRoomPayload>): string {
+  return `${p.version}:${p.status}:${p.phase}:${p.currentRoundNumber}:${p.selectedSuspectSeat}:${p.accusedSeat}:${p.outcome}`;
+}
+
 /**
  * Creates a room document at `/rooms/{roomCode}` in Firestore.
+ * Serialized so concurrent `syncFirestoreRoomState` calls wait for creation to finish.
  */
 export async function createFirestoreRoom(match: MatchState): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) return;
-  const code = match.code.toUpperCase();
-  const path = `rooms/${code}`;
   const basePayload = buildFirestoreRoomPayload(match, uid);
-  try {
-    await setDoc(doc(db, 'rooms', code), {
-      ...basePayload,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+  const code = basePayload.code;
+  const path = `rooms/${code}`;
+
+  if (createdRoomsInSession.has(code)) {
+    return;
   }
+  const existingPromise = roomCreationInFlight.get(code);
+  if (existingPromise) {
+    await existingPromise;
+    return;
+  }
+
+  const createPromise = (async (): Promise<boolean> => {
+    try {
+      await setDoc(doc(db, 'rooms', code), {
+        ...basePayload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      createdRoomsInSession.add(code);
+      lastSyncedSignature.set(code, computeSyncSignature(basePayload));
+      if (basePayload.status === 'COMPLETED') {
+        completedRoomsInSession.add(code);
+      }
+      return true;
+    } catch (error) {
+      roomCreationInFlight.delete(code);
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  })();
+
+  roomCreationInFlight.set(code, createPromise);
+  await createPromise;
 }
 
 /**
  * Updates an active room document at `/rooms/{roomCode}` in Firestore.
- * Uses only the allowed update keys enforced by `firestore.rules`.
+ * Automatically awaits any in-flight `createFirestoreRoom` call or creates the room first
+ * if the user signed in mid-match, and skips redundant or post-COMPLETED writes.
  */
 export async function syncFirestoreRoomState(match: MatchState): Promise<void> {
   const uid = auth.currentUser?.uid;
   if (!uid) return;
-  const code = match.code.toUpperCase();
-  const path = `rooms/${code}`;
   const p = buildFirestoreRoomPayload(match, uid);
+  const code = p.code;
+  const path = `rooms/${code}`;
+
+  // Respect terminal state lock (`existing().status != 'COMPLETED'` in firestore.rules)
+  if (completedRoomsInSession.has(code)) {
+    return;
+  }
+
+  // Wait if room creation is currently in flight
+  const inFlight = roomCreationInFlight.get(code);
+  if (inFlight) {
+    try {
+      await inFlight;
+    } catch {
+      return;
+    }
+  }
+
+  // If the room has not been created in Firestore yet (e.g. user signed in after starting a match), create it first
+  if (!createdRoomsInSession.has(code)) {
+    await createFirestoreRoom(match);
+    return;
+  }
+
+  // Skip no-op writes if nothing changed since creation or last update
+  const sig = computeSyncSignature(p);
+  if (lastSyncedSignature.get(code) === sig) {
+    return;
+  }
+
   try {
     await updateDoc(doc(db, 'rooms', code), {
       rolePack: p.rolePack,
@@ -301,6 +419,10 @@ export async function syncFirestoreRoomState(match: MatchState): Promise<void> {
       seat4Score: p.seat4Score,
       updatedAt: serverTimestamp(),
     });
+    lastSyncedSignature.set(code, sig);
+    if (p.status === 'COMPLETED') {
+      completedRoomsInSession.add(code);
+    }
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -311,7 +433,7 @@ export async function syncFirestoreRoomState(match: MatchState): Promise<void> {
  */
 export async function getFirestoreRoom(roomCode: string): Promise<FirestoreRoomDoc | null> {
   if (!auth.currentUser) return null;
-  const code = roomCode.toUpperCase();
+  const code = normalizeFirestoreRoomCode(roomCode);
   const path = `rooms/${code}`;
   try {
     const snap = await getDoc(doc(db, 'rooms', code));
@@ -329,7 +451,7 @@ export function subscribeToFirestoreRoom(
   roomCode: string,
   onUpdate: (room: FirestoreRoomDoc) => void
 ): Unsubscribe {
-  const code = roomCode.toUpperCase();
+  const code = normalizeFirestoreRoomCode(roomCode);
   const path = `rooms/${code}`;
   return onSnapshot(
     doc(db, 'rooms', code),
